@@ -1,8 +1,10 @@
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { access, mkdir, rm, writeFile } from 'node:fs/promises';
 import {
   AgentWorkflowRunner,
   FileOmegaDurableTaskJournalStore,
+  InMemoryOmegaDurableTaskJournalStore,
   OmegaRuntime,
   ProviderRegistry,
   ToolRegistry,
@@ -117,6 +119,12 @@ export type JobOptions = {
   baseBranch?: string;
   providers?: readonly ModelProvider[];
   dependencies?: Partial<JobDependencies>;
+  /** Observes durable records after they reach disk; intended for auditing and crash tests. */
+  onEffect?: (record: EffectRecord) => Promise<void>;
+  /** Observes checkpoints only after their atomic file write has completed. */
+  onCheckpoint?: (checkpoint: AgentWorkflowCheckpoint) => Promise<void>;
+  /** Observes an effect's return and outcome before its done record is appended. */
+  onEffectExecuted?: EffectExecuted;
 };
 
 export type JobTools = {
@@ -189,6 +197,12 @@ export function settleJob(facts: SettlementFacts): JobResult {
 
 function defaultDependencies(config: Config, input: JobInput, options: JobOptions): JobDependencies {
   const directory = options.checkpointDir ?? getRunDir(input.runId);
+  const githubConfig = {
+    githubOwner: config.githubOwner,
+    githubRepo: config.githubRepo,
+    githubToken: config.githubToken,
+    ...(config.githubApiUrl === undefined ? {} : { githubApiUrl: config.githubApiUrl }),
+  };
   return {
     repositoryDir: options.repositoryDir ?? process.cwd(),
     worktreeDir: options.worktreeDir ?? path.join(directory, 'worktrees', input.issueKey),
@@ -211,13 +225,14 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     getCommitSha,
     updatePullRequest: (prNumber, title, body, timeoutMs) => updatePullRequest(prNumber, title, body, timeoutMs, {
       githubOwner: config.githubOwner, githubRepo: config.githubRepo, githubToken: config.githubToken,
+      ...(config.githubApiUrl === undefined ? {} : { githubApiUrl: config.githubApiUrl }),
     }),
     commit,
     push,
-    findPullRequest,
-    openPullRequest,
-    mergePullRequest,
-    getQualityGateStatus: getQualityGateDetails,
+    findPullRequest: (branch, timeoutMs) => findPullRequest(branch, timeoutMs, githubConfig),
+    openPullRequest: (branch, title, body, timeoutMs, baseBranch) => openPullRequest(branch, title, body, timeoutMs, baseBranch, githubConfig),
+    mergePullRequest: (prNumber, timeoutMs) => mergePullRequest(prNumber, timeoutMs, githubConfig),
+    getQualityGateStatus: (projectKey, prNumber, timeoutMs) => getQualityGateDetails(projectKey, prNumber, timeoutMs, config),
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     gatePolls: 60,
     gateIntervalMs: 60_000,
@@ -293,33 +308,53 @@ async function removeLeftoverWorktree(deps: JobDependencies, input: JobInput): P
 
 async function commitAndPush(deps: JobDependencies, input: JobInput, effect: OutsideEffect): Promise<void> {
   const branch = branchForIssue(input.issueKey);
-  if (await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir)) return;
-  const commitChange = () => deps.commit(`Fix SonarQube issue ${input.issueKey}`, deps.timeoutMs, deps.worktreeDir);
-  await effect('commit', commitChange, async () => {
-    if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files > 0) await commitChange();
-  });
+  // Always replay the effect records. Returning merely because a remote branch
+  // exists would leave an intent-only push ledger after the branch had been
+  // inspected, and would skip reconciliation of an interrupted commit.
+  let remoteBranch: boolean | undefined;
+  const remoteExists = async (): Promise<boolean> => {
+    remoteBranch ??= await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir);
+    return remoteBranch;
+  };
+  const commitChange = async (): Promise<void> => {
+    if (await remoteExists()) return;
+    if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files > 0) {
+      await deps.commit(`Fix SonarQube issue ${input.issueKey}`, deps.timeoutMs, deps.worktreeDir);
+    }
+  };
+  await effect('commit', commitChange, commitChange);
   const pushChange = () => deps.push(branch, deps.timeoutMs, deps.worktreeDir);
-  await effect('push', pushChange, async () => {
-    if (!await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir)) await pushChange();
-  });
+  const reconcilePush = async (): Promise<void> => {
+    if (!await remoteExists()) {
+      await pushChange();
+      remoteBranch = true;
+    }
+  };
+  await effect('push', reconcilePush, reconcilePush);
 }
 
 async function publishChange(deps: JobDependencies, input: JobInput, effect: OutsideEffect): Promise<PublishResult> {
   const branch = branchForIssue(input.issueKey);
   const existing = asPullRequest(await deps.findPullRequest(branch, deps.timeoutMs));
-  if (existing !== null) return { branch, prNumber: String(existing.number), createdPullRequest: false, prState: pullRequestState(existing), prUrl: existing.html_url ?? `${deps.repositoryUrl}/pull/${existing.number}` };
-  await commitAndPush(deps, input, effect);
-  const prNumber = await effect('open_pull_request', async () => {
-    const alreadyOpen = asPullRequest(await deps.findPullRequest(branch, deps.timeoutMs));
-    return alreadyOpen === null ? await deps.openPullRequest(
+  if (existing === null) await commitAndPush(deps, input, effect);
+  const findExisting = () => deps.findPullRequest(branch, deps.timeoutMs);
+  const open = async (): Promise<string> => {
+    const found = asPullRequest(await findExisting());
+    if (found !== null) return String(found.number);
+    return deps.openPullRequest(
       branch,
       `Fix SonarQube issue ${input.issueKey}`,
       `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge into ${deps.baseBranch}.`,
       deps.timeoutMs,
       deps.baseBranch,
-    ) : String(alreadyOpen.number);
-  });
-  return { branch, prNumber, createdPullRequest: true, prState: 'open', prUrl: `${deps.repositoryUrl}/pull/${prNumber}` };
+    );
+  };
+  const prNumber = await effect('open_pull_request', open, open);
+  const pr = existing ?? asPullRequest(await findExisting());
+  return {
+    branch, prNumber, createdPullRequest: pr?.number === undefined ? true : Number(pr.number) !== Number(prNumber),
+    prState: pr === null ? 'open' : pullRequestState(pr), prUrl: pr?.html_url ?? `${deps.repositoryUrl}/pull/${prNumber}`,
+  };
 }
 
 async function mergeChange(deps: JobDependencies, input: JobInput, prNumber: string): Promise<void> {
@@ -397,12 +432,19 @@ export type EffectRecord = {
 
 export type EffectRecorder = (step: string, outcome: string, detail?: string) => Promise<void>;
 export type OutsideEffect = <T>(name: string, execute: () => Promise<T>, reconcile?: () => Promise<T>) => Promise<T>;
+export type EffectExecuted = (record: EffectRecord) => Promise<void>;
 
-export function durableOutsideEffect(effectsPath: string, input: JobInput): OutsideEffect {
+export function durableOutsideEffect(
+  effectsPath: string,
+  input: JobInput,
+  observe: (record: EffectRecord) => Promise<void> = async () => {},
+  executed: EffectExecuted = async () => {},
+): OutsideEffect {
   const loaded = readJsonlFile<EffectRecord>(effectsPath).then((records) => new Map(
-    records.filter((record) => record.step === 'effect').map((record) => [record.detail ?? '', record]),
+    records.filter((record) => record.step === 'effect' && record.runId === input.runId && record.issueKey === input.issueKey)
+      .map((record) => [record.detail ?? '', record]),
   ));
-  return async <T>(name: string, execute: () => Promise<T>, reconcile: () => Promise<T> = execute): Promise<T> => {
+  return async <T>(name: string, execute: () => Promise<T>, reconcile?: () => Promise<T>): Promise<T> => {
     const records = await loaded;
     const previous = records.get(name);
     if (previous?.outcome === 'done' && reconcile === undefined) return previous.value as T;
@@ -412,30 +454,44 @@ export function durableOutsideEffect(effectsPath: string, input: JobInput): Outs
         step: 'effect', outcome: 'intent', detail: name,
       };
       await appendJsonlLine(effectsPath, intent);
+      await observe(intent);
       records.set(name, intent);
     }
-    const value = await (previous === undefined ? execute() : reconcile());
+    const value = await (previous === undefined ? execute() : (reconcile ?? execute)());
     const done: EffectRecord = {
       timestamp: new Date().toISOString(), runId: input.runId, issueKey: input.issueKey,
       step: 'effect', outcome: 'done', detail: name, value,
     };
+    // This audit hook observes the real effect before its completion record. A
+    // crash hook may never return; production observers persist any needed audit.
+    await executed(done);
     if (previous?.outcome !== 'done') await appendJsonlLine(effectsPath, done);
+    await observe(done);
     records.set(name, done);
     return value;
   };
 }
 
-function effectRecorder(effectsPath: string, input: JobInput): EffectRecorder {
-  const recorded = new Set<string>();
+function effectRecorder(
+  effectsPath: string,
+  input: JobInput,
+  observe: (record: EffectRecord) => Promise<void> = async () => {},
+): EffectRecorder {
+  const recorded = readJsonlFile<EffectRecord>(effectsPath).then((records) => new Set(
+    records.filter((record) => record.runId === input.runId && record.issueKey === input.issueKey)
+      .map((record) => `${record.step}:${record.outcome}:${record.detail ?? ''}`),
+  ));
   return async (step, outcome, detail) => {
     const key = `${step}:${outcome}:${detail ?? ''}`;
-    if (recorded.has(key)) return;
-    recorded.add(key);
+    const existing = await recorded;
+    if (existing.has(key)) return;
     const effect: EffectRecord = {
       timestamp: new Date().toISOString(), runId: input.runId, issueKey: input.issueKey, step, outcome,
       ...(detail === undefined ? {} : { detail }),
     };
     await appendJsonlLine(effectsPath, effect);
+    existing.add(key);
+    await observe(effect);
   };
 }
 
@@ -513,7 +569,13 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
   const check = jobTool('check', 'Run target tests and enforce diff and changed-file limits.', {
     fix: { type: 'object' },
   }, async (value) => {
-    if (readTirionResult(value.fix) === null) throw new Error('Fix did not produce a successful Tirion tool result.');
+    // A recovered agent may correctly conclude from the existing diff without
+    // issuing the same model tool call again. Only a durable done record can
+    // stand in for that result; an interrupted intent still fails closed.
+    const tirionResult = readTirionResult(value.fix) ?? await effect('tirion', async (): Promise<TirionResult> => {
+      throw new Error('Fix did not produce a successful Tirion tool result.');
+    });
+    if (tirionResult.exitCode !== 0) throw new Error('Fix did not produce a successful Tirion tool result.');
     const result = await checkChange(config, deps);
     evidence.diff = { files: result.files, changedLines: result.lines };
     evidence.tests = { command: 'npm test', prepareCommand: config.prepareCommand ?? null, passed: result.testsPassed, detail: result.reason };
@@ -527,7 +589,7 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     evidence.commitSha = await deps.getCommitSha?.(deps.timeoutMs, deps.worktreeDir) ?? null;
     await save();
     return { ...result, outcome: 'succeeded' };
-  }, false);
+  });
   const gate = jobTool('gate', 'Poll the SonarQube pull-request quality gate until it passes or the polling deadline expires.', {
     publish: { type: 'object' },
   }, async (value) => {
@@ -567,7 +629,7 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     await record('settle', result.status, result.reason);
     await logEvent(input.runId, input.issueKey, 'settle', `${result.status}: ${result.reason}`);
     return { ...result, prNumber: result.prNumber ?? null };
-  }, false);
+  });
   return { tools: [tirion, pick, check, publish, gate, settle], tirion, agents };
 }
 
@@ -622,7 +684,14 @@ export function readJobResult(value: unknown): JobResult {
   };
 }
 
-export async function saveCheckpoint(directory: string, jobId: string, input: JobInput, event: AgentWorkflowStreamEvent, result?: JobResult): Promise<void> {
+export async function saveCheckpoint(
+  directory: string,
+  jobId: string,
+  input: JobInput,
+  event: AgentWorkflowStreamEvent,
+  result?: JobResult,
+  observe: (checkpoint: AgentWorkflowCheckpoint) => Promise<void> = async () => {},
+): Promise<void> {
   if (event.kind !== 'workflow.checkpointed' || event.checkpoint === undefined) return;
   const saved: JobCheckpoint = {
     version: 1, jobId, input, workflowRunId: event.workflowRunId, checkpoint: event.checkpoint,
@@ -632,6 +701,7 @@ export async function saveCheckpoint(directory: string, jobId: string, input: Jo
   const evidence = await readEvidence(directory, input, defaultNightlyBranch(), '', '');
   evidence.checkpoints[checkpointEvidenceKey(event.checkpoint)] = event.checkpoint.createdAt;
   await saveEvidence(directory, evidence);
+  await observe(event.checkpoint);
 }
 
 function checkpointEvidenceKey(checkpoint: AgentWorkflowCheckpoint): string {
@@ -657,7 +727,22 @@ function runnerFor(
   const providerRegistry = new ProviderRegistry();
   for (const provider of providers) providerRegistry.register(provider);
   const runtime = new OmegaRuntime({ tools: registry, providers: providerRegistry, journal: { store: journal, runId: journalRunId } });
-  return new AgentWorkflowRunner({ runtime, agents: jobTools.agents.all.map((agent) => agent.spec), onEvent });
+  return new AgentWorkflowRunner({
+    runtime,
+    agents: jobTools.agents.all.map((agent) => agent.spec),
+    onEvent,
+    stepHooks: {
+      // An agent call's inner journal must not outlive its physical attempt: Omega
+      // intentionally refuses a persisted `started` call. The outer workflow journal
+      // and effects.jsonl provide durable replay/reconciliation across process deaths.
+      agentRunOptions: ({ workflowRunId, node }) => ({
+        journal: {
+          store: new InMemoryOmegaDurableTaskJournalStore(),
+          runId: `${journalRunId}:${workflowRunId}:${node.id}:${randomUUID()}`,
+        },
+      }),
+    },
+  });
 }
 
 export async function runJob(config: Config, input: JobInput, options: JobOptions = {}): Promise<JobExecution> {
@@ -679,11 +764,15 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
   const deps = defaultDependencies(config, input, options);
   evidence.pullRequest.base = deps.baseBranch;
   await saveEvidence(directory, evidence);
-  await refreshEvidencePr(deps, input, effectsPath, evidence, completed);
-  if (completed !== undefined) return { result: completed, resumed: true };
+  const observeEffect = options.onEffect ?? (async () => {});
+  const observeExecuted = options.onEffectExecuted ?? (async () => {});
+  if (completed !== undefined) {
+    await refreshEvidencePr(deps, input, effectsPath, evidence, completed, observeEffect, observeExecuted);
+    return { result: completed, resumed: true };
+  }
   const tools = createJobTools({
-    config, input, deps, record: effectRecorder(effectsPath, input), evidence,
-    effect: durableOutsideEffect(effectsPath, input), effectsPath,
+    config, input, deps, record: effectRecorder(effectsPath, input, observeEffect), evidence,
+    effect: durableOutsideEffect(effectsPath, input, observeEffect, observeExecuted), effectsPath,
   }, options.providers);
   const workflow = defineJobWorkflow(tools);
   const providers = options.providers ?? tools.agents.providers;
@@ -691,7 +780,7 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
   let workflowRunId = saved?.workflowRunId;
   const runner = runnerFor(tools, providers, journal, `night-shift-job:${input.runId}:${input.issueKey}`, async (event) => {
     workflowRunId ??= event.workflowRunId;
-    await saveCheckpoint(directory, input.issueKey, input, event);
+    await saveCheckpoint(directory, input.issueKey, input, event, undefined, options.onCheckpoint);
     if (event.kind === 'workflow.step.started' || event.kind === 'workflow.step.finished') {
       await logEvent(input.runId, input.issueKey, event.nodeId ?? 'workflow', event.kind);
     }
@@ -711,17 +800,25 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
     version: 1, jobId: input.issueKey, input, workflowRunId, checkpoint, timestamp: new Date().toISOString(), result,
   } satisfies JobCheckpoint);
   await saveEvidence(directory, evidence);
-  await refreshEvidencePr(deps, input, effectsPath, evidence, result);
+  await refreshEvidencePr(deps, input, effectsPath, evidence, result, observeEffect, observeExecuted);
   return { result, resumed: saved !== undefined, run };
 }
 
-async function refreshEvidencePr(deps: JobDependencies, input: JobInput, effectsPath: string, evidence: EvidenceBundle, result: JobResult | undefined): Promise<void> {
+async function refreshEvidencePr(
+  deps: JobDependencies,
+  input: JobInput,
+  effectsPath: string,
+  evidence: EvidenceBundle,
+  result: JobResult | undefined,
+  observe: (record: EffectRecord) => Promise<void> = async () => {},
+  executed: EffectExecuted = async () => {},
+): Promise<void> {
   const prNumber = result?.prNumber ?? (evidence.pullRequest.number === null ? undefined : String(evidence.pullRequest.number));
   if (prNumber === undefined || prNumber === '' || deps.updatePullRequest === undefined) return;
   const title = `Fix SonarQube issue ${input.issueKey}`;
   const body = evidenceSummary(evidence);
   const update = async (): Promise<void> => { await deps.updatePullRequest?.(prNumber, title, body, deps.timeoutMs); };
-  await durableOutsideEffect(effectsPath, input)('update_evidence', update, async () => {
+  await durableOutsideEffect(effectsPath, input, observe, executed)('update_evidence', update, async () => {
     const existing = asPullRequest(await deps.findPullRequest(branchForIssue(input.issueKey), deps.timeoutMs));
     if (existing?.body !== body) await update();
   });

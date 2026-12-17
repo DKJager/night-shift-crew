@@ -4,6 +4,7 @@ export interface Config {
   githubToken: string;
   githubOwner: string;
   githubRepo: string;
+  githubApiUrl?: string;
   omegaApiKey: string;
   omegaModelEndpoint: string;
   scoutModel: string;
@@ -60,6 +61,7 @@ export function loadConfig(): Config {
     githubToken: requiredString(errors, 'GITHUB_TOKEN'),
     githubOwner: requiredString(errors, 'GITHUB_OWNER'),
     githubRepo: requiredString(errors, 'GITHUB_REPO'),
+    ...(process.env.GITHUB_API_URL === undefined ? {} : { githubApiUrl: requiredUrl(errors, 'GITHUB_API_URL') }),
     omegaApiKey: requiredString(errors, 'OMEGA_API_KEY'),
     omegaModelEndpoint: requiredUrl(errors, 'OMEGA_MODEL_ENDPOINT'),
     scoutModel: requiredString(errors, 'SCOUT_MODEL'),

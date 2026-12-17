@@ -23,30 +23,30 @@
         <div class='clearfix'>
             
             <div class='fl pad1y space-right2'>
-                <span class="strong">90.06% </span>
+                <span class="strong">90.32% </span>
                 <span class="quiet">Statements</span>
-                <span class='fraction'>136/151</span>
+                <span class='fraction'>140/155</span>
             </div>
         
             
             <div class='fl pad1y space-right2'>
-                <span class="strong">52.63% </span>
+                <span class="strong">52.38% </span>
                 <span class="quiet">Branches</span>
-                <span class='fraction'>10/19</span>
+                <span class='fraction'>11/21</span>
             </div>
         
             
             <div class='fl pad1y space-right2'>
                 <span class="strong">100% </span>
                 <span class="quiet">Functions</span>
-                <span class='fraction'>6/6</span>
+                <span class='fraction'>7/7</span>
             </div>
         
             
             <div class='fl pad1y space-right2'>
-                <span class="strong">90.06% </span>
+                <span class="strong">90.32% </span>
                 <span class="quiet">Lines</span>
-                <span class='fraction'>136/151</span>
+                <span class='fraction'>140/155</span>
             </div>
         
             
@@ -213,7 +213,11 @@
 <a name='L148'></a><a href='#L148'>148</a>
 <a name='L149'></a><a href='#L149'>149</a>
 <a name='L150'></a><a href='#L150'>150</a>
-<a name='L151'></a><a href='#L151'>151</a></td><td class="line-coverage quiet"><span class="cline-any cline-yes">1x</span>
+<a name='L151'></a><a href='#L151'>151</a>
+<a name='L152'></a><a href='#L152'>152</a>
+<a name='L153'></a><a href='#L153'>153</a>
+<a name='L154'></a><a href='#L154'>154</a>
+<a name='L155'></a><a href='#L155'>155</a></td><td class="line-coverage quiet"><span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
@@ -238,6 +242,10 @@
 <span class="cline-any cline-yes">7x</span>
 <span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
+<span class="cline-any cline-yes">1x</span>
+<span class="cline-any cline-yes">8x</span>
+<span class="cline-any cline-yes">8x</span>
+<span class="cline-any cline-yes">8x</span>
 <span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">4x</span>
 <span class="cline-any cline-yes">4x</span>
@@ -366,7 +374,7 @@
 <span class="cline-any cline-yes">1x</span></td><td class="text"><pre class="prettyprint lang-js">// GitHub operations through the REST API
 import { loadConfig } from './config.js';
 &nbsp;
-export type GitHubConfig = Pick&lt;import('./config.js').Config, 'githubOwner' | 'githubRepo' | 'githubToken'&gt;;
+export type GitHubConfig = Pick&lt;import('./config.js').Config, 'githubOwner' | 'githubRepo' | 'githubToken' | 'githubApiUrl'&gt;;
 &nbsp;
 export interface PullRequest {
   number: number;
@@ -389,10 +397,14 @@ export function setFetchImplementation(fetch: typeof globalThis.fetch): void {
 &nbsp;
 const GITHUB_API_BASE = 'https://api.github.com';
 &nbsp;
+function githubApiBase(supplied?: GitHubConfig): string {
+  return <span class="branch-0 cbranch-no" title="branch not covered" >supplied?.githubApiUrl ?? p</span>rocess.env.GITHUB_API_URL ?? GITHUB_API_BASE;
+}
+&nbsp;
 export async function findPullRequest(branchName: string, timeoutMs: number = 30000, supplied?: GitHubConfig): Promise&lt;PullRequest | null&gt; {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls?state=all&amp;head=${githubOwner}:${branchName}`;
+    const url = `${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls?state=all&amp;head=${githubOwner}:${branchName}`;
     
     const response = await fetchImpl(url, {
       headers: {
@@ -427,7 +439,7 @@ export async function openPullRequest(
 ): Promise&lt;string&gt; {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls`;
+    const url = `${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls`;
     
     const response = await fetchImpl(url, {
       method: 'POST',
@@ -463,7 +475,7 @@ export async function openPullRequest(
 export async function mergePullRequest(prNumber: string, timeoutMs: number = 60000, supplied?: GitHubConfig): Promise&lt;void&gt; {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}/merge`;
+    const url = `${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}/merge`;
     
     const response = await fetchImpl(url, {
       method: 'PUT',
@@ -497,7 +509,7 @@ export async function updatePullRequest(
 ): Promise&lt;void&gt; {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const response = await fetchImpl(`${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}`, {
+    const response = await fetchImpl(`${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${githubToken}`,
@@ -520,7 +532,7 @@ export async function updatePullRequest(
             <div class='footer quiet pad2 space-top1 center small'>
                 Code coverage generated by
                 <a href="https://istanbul.js.org/" target="_blank" rel="noopener noreferrer">istanbul</a>
-                at 2026-12-17T19:01:57.719Z
+                at 2026-12-17T19:42:20.074Z
             </div>
         <script src="prettify.js"></script>
         <script>

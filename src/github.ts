@@ -1,7 +1,7 @@
 // GitHub operations through the REST API
 import { loadConfig } from './config.js';
 
-export type GitHubConfig = Pick<import('./config.js').Config, 'githubOwner' | 'githubRepo' | 'githubToken'>;
+export type GitHubConfig = Pick<import('./config.js').Config, 'githubOwner' | 'githubRepo' | 'githubToken' | 'githubApiUrl'>;
 
 export interface PullRequest {
   number: number;
@@ -24,10 +24,14 @@ export function setFetchImplementation(fetch: typeof globalThis.fetch): void {
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
+function githubApiBase(supplied?: GitHubConfig): string {
+  return supplied?.githubApiUrl ?? process.env.GITHUB_API_URL ?? GITHUB_API_BASE;
+}
+
 export async function findPullRequest(branchName: string, timeoutMs: number = 30000, supplied?: GitHubConfig): Promise<PullRequest | null> {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls?state=all&head=${githubOwner}:${branchName}`;
+    const url = `${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls?state=all&head=${githubOwner}:${branchName}`;
     
     const response = await fetchImpl(url, {
       headers: {
@@ -62,7 +66,7 @@ export async function openPullRequest(
 ): Promise<string> {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls`;
+    const url = `${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls`;
     
     const response = await fetchImpl(url, {
       method: 'POST',
@@ -98,7 +102,7 @@ export async function openPullRequest(
 export async function mergePullRequest(prNumber: string, timeoutMs: number = 60000, supplied?: GitHubConfig): Promise<void> {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}/merge`;
+    const url = `${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}/merge`;
     
     const response = await fetchImpl(url, {
       method: 'PUT',
@@ -132,7 +136,7 @@ export async function updatePullRequest(
 ): Promise<void> {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
-    const response = await fetchImpl(`${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}`, {
+    const response = await fetchImpl(`${githubApiBase(supplied)}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${githubToken}`,
