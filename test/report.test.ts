@@ -41,6 +41,25 @@ test('the morning report derives every number from the ledger and puts Needs you
   ok(html.includes('Hours worked: 2h 0m'));
 });
 
+test('nightly human sign-off is the first need and quality-budget stop is visible in both reports', async () => {
+  const amended = [
+    ...ledger,
+    entry('quality_budget', 'stopped', '2026-04-02T00:00:00.000Z', { reason: 'new_coverage=ERROR. No new jobs will start.' }),
+    entry('nightly', 'published', '2026-04-02T00:00:00.000Z', { branch: 'night/2026-04-01', prNumber: '44', prUrl: 'https://example.test/pull/44', reason: 'Human sign-off required.' }),
+  ];
+  const data = ledgerReport(amended);
+  ok(data.needsYou[0]?.issue.includes('Nightly PR #44'));
+  ok(data.needsYou[0]?.reason.includes('new_coverage=ERROR'));
+  equal(data.nightlyPullRequest?.branch, 'night/2026-04-01');
+  const markdown = await generateMarkdownReport(amended);
+  ok(markdown.indexOf('Nightly PR #44') < markdown.indexOf('**S1**: Reviewer rejected'));
+  ok(markdown.includes('Human sign-off: required before merge to main'));
+  ok(markdown.includes('new_coverage=ERROR. No new jobs will start.'));
+  const html = await generateHtmlReport(amended);
+  ok(html.includes('Nightly PR #44'));
+  ok(html.includes('new_coverage=ERROR'));
+});
+
 test('report generation rejects a number that is not in the ledger', async () => {
   const forged = [...ledger, { ...ledger[0], merged: 999 } as unknown as LedgerEntry];
   await rejects(generateMarkdownReport(forged), /unverified field: merged/);

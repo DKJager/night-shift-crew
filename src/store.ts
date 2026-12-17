@@ -73,8 +73,8 @@ export function getRunDir(runId: string): string {
 }
 
 // Get the log file path for a specific run ID
-export function getLogPath(runId: string): string {
-  return path.join(getRunDir(runId), 'night-shift.log');
+export function getLogPath(runId: string, runsDirectory?: string): string {
+  return path.join(runsDirectory ?? path.join(process.cwd(), 'runs'), runId, 'night-shift.log');
 }
 
 // Get the effects file path for a specific run ID

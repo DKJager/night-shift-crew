@@ -18,6 +18,25 @@ export async function withExecFileImplementation<T>(impl: typeof execFileAsync, 
   try { return await run(); } finally { execFileImpl = previous; }
 }
 
+export async function localBranchExists(branchName: string, timeoutMs: number = 10000, cwd?: string): Promise<boolean> {
+  try {
+    await execFileImpl('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    return true;
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === 1 || code === '1') return false;
+    throw new Error(`Failed to check local branch: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+export async function createBranch(branchName: string, baseBranch: string = 'main', timeoutMs: number = 30000, cwd?: string): Promise<void> {
+  try {
+    await execFileImpl('git', ['branch', branchName, baseBranch], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+  } catch (error) {
+    throw new Error(`Failed to create branch: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 export async function addWorktree(branchName: string, path: string, timeoutMs: number = 30000, cwd?: string): Promise<void> {
   try {
     await execFileImpl('git', ['worktree', 'add', path, branchName], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
@@ -26,9 +45,9 @@ export async function addWorktree(branchName: string, path: string, timeoutMs: n
   }
 }
 
-export async function createWorktree(branchName: string, directory: string, timeoutMs: number = 30000, cwd?: string): Promise<void> {
+export async function createWorktree(branchName: string, directory: string, timeoutMs: number = 30000, cwd?: string, baseBranch: string = 'main'): Promise<void> {
   try {
-    await execFileImpl('git', ['worktree', 'add', '-b', branchName, directory], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    await execFileImpl('git', ['worktree', 'add', '-b', branchName, directory, baseBranch], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
   } catch (error) {
     throw new Error(`Failed to create worktree: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -88,6 +107,15 @@ export async function getDiff(timeoutMs: number = 10000, cwd?: string): Promise<
     return stdout;
   } catch (error) {
     throw new Error(`Failed to read diff: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+export async function getCommitSha(timeoutMs: number = 10000, cwd?: string): Promise<string> {
+  try {
+    const { stdout } = await execFileImpl('git', ['rev-parse', 'HEAD'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    return stdout.trim();
+  } catch (error) {
+    throw new Error(`Failed to read commit SHA: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

@@ -7,9 +7,10 @@ export async function logEvent(
   runId: string,
   jobKey: string | null,
   step: string,
-  outcome: string
+  outcome: string,
+  runsDirectory?: string,
 ): Promise<void> {
-  const logPath = getLogPath(runId);
+  const logPath = getLogPath(runId, runsDirectory);
   const dir = path.dirname(logPath);
   await fs.mkdir(dir, { recursive: true });
   
@@ -21,14 +22,14 @@ export async function logEvent(
 }
 
 // Log a heartbeat message
-export async function logHeartbeat(runId: string): Promise<void> {
-  await logEvent(runId, null, 'HEARTBEAT', 'Still working');
+export async function logHeartbeat(runId: string, runsDirectory?: string): Promise<void> {
+  await logEvent(runId, null, 'HEARTBEAT', 'Still working', runsDirectory);
 }
 
 // Start a periodic heartbeat
-export function startHeartbeat(runId: string, intervalMinutes: number = 5): NodeJS.Timeout {
+export function startHeartbeat(runId: string, intervalMinutes: number = 5, runsDirectory?: string): NodeJS.Timeout {
   return setInterval(() => {
-    logHeartbeat(runId).catch(error => {
+    logHeartbeat(runId, runsDirectory).catch(error => {
       console.error('Failed to log heartbeat:', error);
     });
   }, intervalMinutes * 60 * 1000);

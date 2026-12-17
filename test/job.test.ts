@@ -1,6 +1,6 @@
 import { deepEqual, equal, ok, rejects, strictEqual } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -44,6 +44,8 @@ function dependencies(worktreeDir: string, overrides: Partial<JobDependencies> =
     checkDiffLimits: async () => ({ withinLimits: true, files: 1, lines: 4 }),
     checkChangedFiles: async () => true,
     getDiffStats: async () => ({ files: 1, lines: 4 }),
+    getCommitSha: async () => '0123456789abcdef0123456789abcdef01234567',
+    updatePullRequest: async () => {},
     getDiff: async () => 'diff --git a/src/example.ts b/src/example.ts\n+const fixed = true;',
     branchExistsOnOrigin: async () => false,
     commit: async () => {}, push: async () => {},
@@ -105,6 +107,93 @@ test('the graph contains only the seven specified job steps and skips publish af
   equal(execution.result.reason, 'Target tests failed.');
   const effects = JSON.parse(`[${(await readFile(path.join(directory, 'effects.jsonl'), 'utf8')).trim().split('\n').join(',')}]`) as EffectRecord[];
   deepEqual(effects.filter((effect) => effect.step !== 'effect').map((effect) => effect.step), ['pick', 'fix', 'check', 'settle']);
+});
+
+test('writes a complete evidence bundle and readable PR summary with a nightly base', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-evidence-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  let body = '';
+  const execution = await runJob(config, { ...input, rule: 'typescript:S123', message: 'Remove this duplication.' }, {
+    checkpointDir: directory, baseBranch: 'night/2026-04-02',
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '{"approved":true,"reason":"Focused and correct."}'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      openPullRequest: async (branch, _title, prBody, _timeout, base) => { body = prBody; equal(base, 'night/2026-04-02'); equal(branch, 'crew/S123'); return '17'; },
+      updatePullRequest: async (_number, _title, prBody) => { body = prBody; },
+      getQualityGateStatus: async () => ({ status: 'OK', readAt: '2026-04-02T23:00:00.000Z', conditions: [] }),
+    }),
+  });
+  equal(execution.result.status, 'merged');
+  const evidence = JSON.parse(await readFile(path.join(directory, 'evidence', 'S123.json'), 'utf8')) as Record<string, unknown>;
+  deepEqual(evidence.issue, { key: 'S123', rule: 'typescript:S123', message: 'Remove this duplication.' });
+  deepEqual(evidence.tirion, { sessionId: 'session-1', summary: 'Fixed.' });
+  equal(evidence.commitSha, '0123456789abcdef0123456789abcdef01234567');
+  deepEqual(evidence.diff, { files: 1, changedLines: 4 });
+  deepEqual(evidence.pullRequest, { number: 17, url: 'https://github.com/owner/repo/pull/17', head: 'crew/S123', base: 'night/2026-04-02' });
+  deepEqual(evidence.qualityGate, { status: 'OK', readAt: '2026-04-02T23:00:00.000Z' });
+  deepEqual(evidence.reviewer, { model: 'reviewer-model', maker: 'Anthropic', decision: 'approved', reason: 'Focused and correct.' });
+  deepEqual(evidence.tests, { command: 'npm test', prepareCommand: null, passed: true, detail: 'Local checks passed.' });
+  equal(evidence.outcome, 'merged');
+  const checkpoints = evidence.checkpoints as Record<string, string>;
+  ok(Object.keys(checkpoints).length >= 3, JSON.stringify(checkpoints));
+  ok(Object.keys(checkpoints).some((key) => key.startsWith('after_superstep:')));
+  ok(Object.keys(checkpoints).some((key) => key.startsWith('finished:')));
+  ok(body.includes('after_superstep:'));
+  ok(Object.values(checkpoints).every((time) => Number.isFinite(Date.parse(time))));
+  ok(body.includes('Tirion session: session-1'));
+  ok(body.includes('Focused and correct.'));
+  ok(body.includes('person must sign off'));
+});
+
+test('partial failed-job evidence retains null PR and gate values rather than guessing', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-evidence-failed-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), { runTests: async () => false }),
+  });
+  equal(execution.result.status, 'dropped');
+  const evidence = JSON.parse(await readFile(path.join(directory, 'evidence', 'S123.json'), 'utf8')) as { pullRequest: { number: number | null; url: string | null; base: string }; qualityGate: { status: string | null; readAt: string | null }; tirion: { sessionId: string | null } };
+  deepEqual(evidence.pullRequest, { number: null, url: null, head: 'crew/S123', base: evidence.pullRequest.base });
+  deepEqual(evidence.qualityGate, { status: null, readAt: null });
+  equal(evidence.tirion.sessionId, 'session-1');
+});
+
+test('a finished checkpoint resumes only a missing final evidence refresh, at most once', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-evidence-resume-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  let failRefresh = true;
+  let refreshes = 0;
+  let body = '';
+  const fakes = dependencies(path.join(directory, 'worktree'), {
+    findPullRequest: async () => body === '' ? null : { number: 17, title: 'Fixed', state: 'closed', merged_at: '2026-04-02T23:00:00.000Z', head: { ref: 'crew/S123' }, body },
+    updatePullRequest: async (_number, _title, value) => {
+      if (failRefresh) throw new Error('crash before evidence refresh');
+      refreshes += 1;
+      body = value;
+    },
+  });
+  const jobProviders = [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '{"approved":true,"reason":"Focused and correct."}'), provider('crew-reporter')];
+  const options = { checkpointDir: directory, providers: jobProviders, dependencies: fakes };
+  await rejects(runJob(config, input, options), /crash before evidence refresh/);
+  const saved = JSON.parse(await readFile(checkpointPath(input.issueKey, directory), 'utf8')) as JobCheckpoint;
+  equal(saved.checkpoint.phase, 'finished');
+  failRefresh = false;
+  const resumed = await runJob(config, input, options);
+  equal(resumed.resumed, true);
+  equal(resumed.result.status, 'merged');
+  equal(refreshes, 1);
+  ok(body.includes('Reviewer: reviewer-model'));
+  await runJob(config, input, options);
+  equal(refreshes, 1, 'a completed evidence effect must be reconciled without another update');
+});
+
+test('an unreadable evidence bundle fails closed instead of replacing observed values', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-evidence-malformed-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await mkdir(path.join(directory, 'evidence'), { recursive: true });
+  await writeFile(path.join(directory, 'evidence', 'S123.json'), '{broken', 'utf8');
+  await rejects(runJob(config, input, { checkpointDir: directory, providers }), /existing evidence must not be replaced/);
 });
 
 test('publish is idempotent when the pull request already exists', async (context) => {

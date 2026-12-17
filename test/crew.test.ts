@@ -7,6 +7,7 @@ import type { ModelRequest } from '@future-agi/omega-core';
 import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../src/config.js';
 import { currentShift, ledgerModelProvider, resumeNightShift, runNightShift, type CrewOptions } from '../src/crew.js';
+import { Nightly, type NightlyDependencies } from '../src/nightly.js';
 import type { JobCheckpoint, JobExecution, JobInput, JobOptions } from '../src/job.js';
 import type { LedgerEntry } from '../src/report.js';
 import type { SonarIssue } from '../src/sonar.js';
@@ -22,7 +23,20 @@ const issue: SonarIssue = { key: 'S1', rule: 'ts:S1', component: 'repo:src/a.ts'
 
 type DependencyOverrides = NonNullable<CrewOptions['dependencies']>;
 
-function harness(overrides: DependencyOverrides = {}) {
+function fakeNightly(directory: string, overrides: Partial<NightlyDependencies> = {}): Nightly {
+  const recorded: LedgerEntry[] = [];
+  const deps: NightlyDependencies = {
+    repositoryDir: directory, localBranchExists: async () => true, createBranch: async () => {},
+    branchExistsOnOrigin: async () => true, push: async () => {}, findPullRequest: async () => null,
+    openPullRequest: async () => '99', updatePullRequest: async () => {},
+    getQualityGate: async () => ({ status: 'OK', conditions: [], readAt: '2026-04-02T00:00:00.000Z' }),
+    record: async (entry) => { recorded.push({ ...entry, timestamp: '2026-04-02T00:00:00.000Z' }); },
+    log: async () => {}, now: () => new Date('2026-04-02T00:00:00.000Z'), ...overrides,
+  };
+  return new Nightly(config, deps, path.join(directory, 'night-run'));
+}
+
+function harness(overrides: DependencyOverrides = {}, directory = '/tmp/night-shift-fake') {
   const calls: Array<{ name: string; args: unknown[] }> = [];
   const recorded: LedgerEntry[] = [];
   let time = Date.parse('2026-04-02T00:00:00.000Z');
@@ -36,6 +50,8 @@ function harness(overrides: DependencyOverrides = {}) {
     rescanIntervalMs: 60_000,
     record: async (...args) => { calls.push({ name: 'record', args }); recorded.push(args[1]); },
     log: async (...args) => { calls.push({ name: 'log', args }); },
+    nightly: fakeNightly(directory),
+    writeReports: async () => {},
     ...overrides,
   };
   return { calls, recorded, dependencies };
@@ -105,7 +121,7 @@ test('finished checkpoints are not repeated and jobs execute one at a time', asy
     equal(calls.filter((call) => call.name === 'runJob').length, 1);
     equal(maxActive, 1);
     const state = JSON.parse(await readFile(path.join(directory, 'current.json'), 'utf8')) as { runId: string; status: string };
-    deepEqual(state, { runId: 'night-run', startedAt: '2026-04-02T00:00:00.000Z', status: 'finished', updatedAt: '2026-04-02T01:00:00.000Z' });
+    deepEqual(state, { runId: 'night-run', startedAt: '2026-04-02T00:00:00.000Z', status: 'finished', updatedAt: '2026-04-02T01:00:00.000Z', nightlyBranch: 'night/2026-04-02' });
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -138,7 +154,7 @@ test('resume-only runs recovery before finishing, never scouts, and writes times
     const entries = (await readFile(path.join(directory, 'old-run', 'ledger.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as LedgerEntry);
     deepEqual(entries.map((entry) => [entry.kind, entry.outcome]), [['resume', 'started'], ['job', 'tried'], ['job', 'left_open'], ['resume', 'finished']]);
     ok(entries.every((entry) => entry.timestamp === '2026-04-02T00:00:00.000Z'));
-    deepEqual(await currentShift(options(directory, dependencies)), { runId: 'night-run', startedAt: '2026-04-02T00:00:00.000Z', status: 'finished', updatedAt: '2026-04-02T00:00:00.000Z' });
+    deepEqual(await currentShift(options(directory, dependencies)), { runId: 'night-run', startedAt: '2026-04-02T00:00:00.000Z', status: 'finished', updatedAt: '2026-04-02T00:00:00.000Z', nightlyBranch: 'night/2026-04-02' });
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -152,6 +168,23 @@ test('job failures are recorded with their reason and stop the shift honestly', 
     equal(recorded.some((entry) => entry.kind === 'job' && entry.outcome === 'failed' && entry.reason === 'worker unavailable'), true);
     equal(recorded.some((entry) => entry.kind === 'crash' && entry.reason === 'worker unavailable'), true);
     equal((await currentShift(options(directory, dependencies)))?.status, 'failed');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('new jobs use the nightly base and a failed nightly condition prevents scouting', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-nightly-budget-'));
+  try {
+    const first = harness({ sleep: async () => { throw new Error('stop after one rescan'); } }, directory);
+    await rejects(runNightShift(config, options(directory, first.dependencies)), /stop after one rescan/);
+    const jobOptions = first.calls.find((call) => call.name === 'runJob')?.args[2] as JobOptions;
+    equal(jobOptions.baseBranch, 'night/2026-04-02');
+    const stoppedDirectory = await mkdtemp(path.join(tmpdir(), 'crew-nightly-stopped-'));
+    try {
+      const stopped = harness({ nightly: fakeNightly(stoppedDirectory, { getQualityGate: async () => ({ status: 'ERROR', readAt: '2026-04-02T00:00:00.000Z', conditions: [{ metricKey: 'new_coverage', status: 'ERROR', comparator: 'LT', errorThreshold: '80', actualValue: '70' }] }), findPullRequest: async () => ({ number: 99, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' } }) }) }, stoppedDirectory);
+      await stopped.dependencies.nightly?.publish();
+      await runNightShift(config, options(stoppedDirectory, stopped.dependencies));
+      equal(stopped.calls.some((call) => call.name === 'scout' || call.name === 'runJob'), false);
+    } finally { await rm(stoppedDirectory, { recursive: true, force: true }); }
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

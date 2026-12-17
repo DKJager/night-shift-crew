@@ -12,7 +12,7 @@ export interface TokenUsage {
 /** The only input to reporting: facts already recorded by the crew. */
 export interface LedgerEntry {
   timestamp: string;
-  kind: 'shift' | 'job' | 'crash' | 'resume' | 'gate' | 'review' | 'tokens';
+  kind: 'shift' | 'job' | 'crash' | 'resume' | 'gate' | 'review' | 'tokens' | 'nightly' | 'quality_budget' | 'effect';
   outcome: string;
   issueKey?: string;
   reason?: string;
@@ -20,6 +20,9 @@ export interface LedgerEntry {
   fixer?: string;
   reviewer?: string;
   tokens?: TokenUsage;
+  prNumber?: string;
+  prUrl?: string;
+  branch?: string;
 }
 
 export interface MorningReportData {
@@ -33,6 +36,8 @@ export interface MorningReportData {
   tokensUsed: string;
   disagreements: Array<{ fixer: string; reviewer: string; issue: string }>;
   needsYou: Array<{ issue: string; reason: string }>;
+  nightlyPullRequest: { branch: string; number: string; url: string } | null;
+  qualityBudget: string;
 }
 
 const eventKeys: Record<LedgerEntry['kind'], ReadonlySet<string>> = {
@@ -40,12 +45,15 @@ const eventKeys: Record<LedgerEntry['kind'], ReadonlySet<string>> = {
   job: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'reason']),
   crash: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'reason', 'location']),
   resume: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'reason', 'location']),
-  gate: new Set(['timestamp', 'kind', 'outcome', 'issueKey']),
+  gate: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'location', 'reason']),
   review: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'reason', 'fixer', 'reviewer']),
   tokens: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'tokens']),
+  nightly: new Set(['timestamp', 'kind', 'outcome', 'reason', 'prNumber', 'prUrl', 'branch']),
+  quality_budget: new Set(['timestamp', 'kind', 'outcome', 'reason']),
+  effect: new Set(['timestamp', 'kind', 'outcome', 'reason']),
 };
 
-const optionalText = ['issueKey', 'reason', 'location', 'fixer', 'reviewer'] as const;
+const optionalText = ['issueKey', 'reason', 'location', 'fixer', 'reviewer', 'prNumber', 'prUrl', 'branch'] as const;
 const tokenKeys = ['inputTokens', 'outputTokens', 'reasoningTokens', 'totalTokens'] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -106,6 +114,24 @@ function latestSettlements(entries: readonly LedgerEntry[]): Map<string, LedgerE
   return settled;
 }
 
+function latestNightlyPr(entries: readonly LedgerEntry[]): MorningReportData['nightlyPullRequest'] {
+  const entry = [...entries].reverse().find((item) => item.kind === 'nightly' && item.outcome === 'published');
+  if (entry === undefined) return null;
+  return { branch: entry.branch ?? 'Not recorded', number: entry.prNumber ?? 'Not recorded', url: entry.prUrl ?? 'Not recorded' };
+}
+
+function latestBudget(entries: readonly LedgerEntry[]): string {
+  const entry = [...entries].reverse().find((item) => item.kind === 'quality_budget');
+  return entry?.reason ?? 'No quality-budget observation recorded.';
+}
+
+function latestNightly(entries: readonly LedgerEntry[]): Array<{ issue: string; reason: string }> {
+  const pr = latestNightlyPr(entries);
+  if (pr === null) return [];
+  const budget = [...entries].reverse().find((entry) => entry.kind === 'quality_budget' && entry.outcome === 'stopped');
+  return [{ issue: `Nightly PR #${pr.number}: ${pr.url}`, reason: `Human sign-off required before ${pr.branch} can merge to main.${budget === undefined ? '' : ` ${budget.reason ?? ''}`}` }];
+}
+
 function elapsed(start: number, end: number): string {
   const minutes = Math.round((end - start) / 60_000);
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
@@ -151,7 +177,7 @@ export function ledgerReport(entries: readonly LedgerEntry[], now?: Date): Morni
     outcome: entry.outcome,
     reason: entry.reason ?? 'No settlement reason was recorded.',
   }));
-  const gates = entries.filter((entry) => entry.kind === 'gate');
+  const gates = entries.filter((entry) => entry.kind === 'gate' && entry.issueKey !== undefined);
   const latestGate = gates.at(-1);
   const tokens = entries.filter((entry) => entry.kind === 'tokens').reduce((sum, entry) => sum + tokenTotal(entry.tokens ?? {}), 0);
   return {
@@ -164,7 +190,9 @@ export function ledgerReport(entries: readonly LedgerEntry[], now?: Date): Morni
     qualityGateStatus: latestGate === undefined ? 'No quality gate observations in the ledger.' : `Latest: ${latestGate.issueKey ?? 'unknown issue'} — ${latestGate.outcome}`,
     tokensUsed: tokens === 0 && !entries.some((entry) => entry.kind === 'tokens') ? 'Not reported by providers.' : `${tokens}`,
     disagreements,
-    needsYou,
+    needsYou: [...latestNightly(entries), ...needsYou],
+    nightlyPullRequest: latestNightlyPr(entries),
+    qualityBudget: latestBudget(entries),
   };
 }
 
@@ -180,6 +208,7 @@ function list(items: readonly string[]): string {
 function details(data: MorningReportData): Record<string, string> {
   return {
     needsYou: list(data.needsYou.map((entry) => `**${entry.issue}**: ${entry.reason}`)),
+    nightly: `- Nightly pull request: ${data.nightlyPullRequest === null ? 'Not recorded.' : `${data.nightlyPullRequest.branch} #${data.nightlyPullRequest.number} ${data.nightlyPullRequest.url}`}\n- Human sign-off: required before merge to main.\n- Quality budget: ${data.qualityBudget}\n`,
     shift: `- ${data.shiftTimes}\n- Hours worked: ${data.hoursWorked}\n`,
     crashes: list(data.crashes.map((entry) => `${entry.time}: ${entry.location}`)),
     jobs: `- Tried: ${data.jobs.tried}\n- Merged: ${data.jobs.merged}\n- Left open: ${data.jobs.open}\n- Dropped: ${data.jobs.dropped}\n- Issues closed: ${data.issuesClosed}\n- Quality gate: ${data.qualityGateStatus}\n${list(data.settlements.map((entry) => `**${entry.issue}** ${entry.outcome}: ${entry.reason}`))}`,
@@ -191,7 +220,7 @@ function details(data: MorningReportData): Record<string, string> {
 export async function generateMarkdownReport(entries: readonly LedgerEntry[], now?: Date): Promise<string> {
   const data = ledgerReport(entries.map(parseLedgerEntry), now);
   const part = details(data);
-  return `# Night Shift Crew morning report\n\n## Needs you\n\n${part.needsYou}\n## Shift\n\n${part.shift}\n## Crashes and resumption\n\n${part.crashes}\n## Work\n\n${part.jobs}\n${part.tokens}\n## Fixer and reviewer disagreements\n\n${part.disagreements}\nThe ledger has spoken. Optimism was not counted as a merge condition.\n`;
+  return `# Night Shift Crew morning report\n\n## Needs you\n\n${part.needsYou}\n## Nightly branch and human sign-off\n\n${part.nightly}\n## Shift\n\n${part.shift}\n## Crashes and resumption\n\n${part.crashes}\n## Work\n\n${part.jobs}\n${part.tokens}\n## Fixer and reviewer disagreements\n\n${part.disagreements}\nThe ledger has spoken. Optimism was not counted as a merge condition.\n`;
 }
 
 function escapeHtml(value: string): string {
@@ -207,7 +236,7 @@ export async function generateHtmlReport(entries: readonly LedgerEntry[], now?: 
   const data = ledgerReport(entries.map(parseLedgerEntry), now);
   const part = details(data);
   const sections = [
-    ['Needs you', part.needsYou], ['Shift', part.shift], ['Crashes and resumption', part.crashes],
+    ['Needs you', part.needsYou], ['Nightly branch and human sign-off', part.nightly], ['Shift', part.shift], ['Crashes and resumption', part.crashes],
     ['Work', part.jobs], ['Model usage', part.tokens], ['Fixer and reviewer disagreements', part.disagreements],
   ];
   return `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Night Shift Crew morning report</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#20242a}h1,h2{color:#243b53}section{margin:1.5rem 0}li{margin:.4rem 0}footer{border-top:1px solid #ccd3da;padding-top:1rem;color:#52606d}</style></head><body><h1>Night Shift Crew morning report</h1>${sections.map(([title, body]) => `<section><h2>${title}</h2>${htmlList(body ?? '')}</section>`).join('')}<footer>The ledger has spoken. Optimism was not counted as a merge condition.</footer></body></html>\n`;

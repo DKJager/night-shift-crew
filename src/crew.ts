@@ -8,13 +8,15 @@ import { appendJsonlLine, readJsonFile, readJsonlFile, writeJsonFile } from './s
 import { logEvent, startHeartbeat, stopHeartbeat } from './nightlog.js';
 import { runJob, type EffectRecord, type JobCheckpoint, type JobExecution, type JobInput, type JobOptions, type JobResult } from './job.js';
 import { searchIssues, type SonarIssue } from './sonar.js';
-import type { LedgerEntry, TokenUsage } from './report.js';
+import { writeMorningReports, type LedgerEntry, type TokenUsage } from './report.js';
+import { defaultNightlyDependencies, Nightly, readNightlyState, type NightlyDependencies } from './nightly.js';
 
 export interface ShiftState {
   runId: string;
   startedAt: string;
   status: 'running' | 'finished' | 'failed';
   updatedAt: string;
+  nightlyBranch?: string;
   error?: string;
 }
 
@@ -28,6 +30,7 @@ export interface CrewDependencies {
   rescanIntervalMs: number;
   record: RecordLedger;
   log: (runId: string, issueKey: string | null, step: string, outcome: string) => Promise<void>;
+  nightly: Nightly;
 }
 
 export interface CrewOptions {
@@ -36,6 +39,9 @@ export interface CrewOptions {
   providers?: readonly ModelProvider[];
   dependencies?: Partial<Omit<CrewDependencies, 'record'>> & {
     record?: (runId: string, entry: LedgerEntry) => Promise<void>;
+    nightly?: Nightly;
+    nightlyDependencies?: Partial<NightlyDependencies>;
+    writeReports?: (runId: string, now?: Date, runDirectory?: string) => Promise<unknown>;
   };
 }
 
@@ -128,10 +134,13 @@ export function ledgerModelProvider(
 }
 
 function defaultDependencies(config: Config, runId: string, options: CrewOptions): CrewDependencies {
+  let nightly: Nightly;
   const sink = options.dependencies?.record ?? (async (id: string, entry: LedgerEntry) => appendJsonlLine(ledgerPath(options, id), entry));
   const clock = options.dependencies?.now ?? (() => new Date());
   const record: RecordLedger = async (id, entry) => sink(id, { ...entry, timestamp: clock().toISOString() });
   const overrides = { ...options.dependencies, record };
+  const suppliedNightly = options.dependencies?.nightly;
+  const nightlyDependencies = options.dependencies?.nightlyDependencies;
   return {
     searchIssues,
     scout: async (issues) => {
@@ -146,12 +155,14 @@ function defaultDependencies(config: Config, runId: string, options: CrewOptions
     jobOptions: (jobRunId, input) => ({
       checkpointDir: path.join(runsDirectory(options), jobRunId),
       effectsPath: path.join(runsDirectory(options), jobRunId, 'effects.jsonl'),
+      baseBranch: nightly.branch,
       providers: modelProviders(config, options.providers).map((provider) => ledgerModelProvider(provider, jobRunId, input.issueKey, record)),
     }),
     now: clock,
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     rescanIntervalMs: 60_000,
     log: logEvent,
+    nightly: nightly = suppliedNightly ?? new Nightly(config, { ...defaultNightlyDependencies(config, runId, { runsDir: runsDirectory(options), now: clock }), ...nightlyDependencies }, path.join(runsDirectory(options), runId)),
     ...overrides,
   };
 }
@@ -207,6 +218,7 @@ async function executeJob(config: Config, input: JobInput, options: CrewOptions,
     const result = execution.result;
     await recordEffects(input.runId, options, deps);
     await deps.record(input.runId, { kind: 'job', outcome: result.status, issueKey: result.issueKey, reason: result.reason });
+    if (result.status === 'merged') await deps.nightly.accepted(result.issueKey);
     return result;
   } catch (error) {
     const reason = errorText(error);
@@ -232,17 +244,29 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
   const mutableOptions = { ...options, runId };
   const deps = defaultDependencies(config, runId, mutableOptions);
   const { record, now } = deps;
-  const state: ShiftState = { runId, startedAt: existing?.startedAt ?? now().toISOString(), status: 'running', updatedAt: now().toISOString() };
+  const nightly = await readNightlyState(path.join(runsDirectory(mutableOptions), runId));
+  if (nightly !== undefined && options.dependencies?.nightly === undefined) {
+    const restoredDependencies = { ...defaultNightlyDependencies(config, runId, { runsDir: runsDirectory(mutableOptions), now }), ...options.dependencies?.nightlyDependencies };
+    restoredDependencies.record = async (entry) => record(runId, entry);
+    restoredDependencies.log = async (issueKey, step, outcome) => deps.log(runId, issueKey, step, outcome);
+    deps.nightly = new Nightly(config, restoredDependencies, path.join(runsDirectory(mutableOptions), runId), nightly);
+  }
+  const state: ShiftState = { runId, startedAt: existing?.startedAt ?? now().toISOString(), status: 'running', updatedAt: now().toISOString(), nightlyBranch: deps.nightly.branch };
   const deadline = Date.parse(state.startedAt) + config.maxHours * 3_600_000;
-  const heartbeat = startHeartbeat(runId);
+  const heartbeat = startHeartbeat(runId, 5, runsDirectory(mutableOptions));
   try {
     await writeState(mutableOptions, state);
     if (existing === null) await record(runId, { kind: 'shift', outcome: 'started' });
+    await deps.nightly.prepare();
+    await deps.nightly.restoreAccepted(await readJsonlFile<LedgerEntry>(path.join(runsDirectory(mutableOptions), runId, 'ledger.jsonl')));
     await resumePending(config, mutableOptions, deps);
+    if (!resumeOnly && deps.nightly.snapshot.acceptedFixes - deps.nightly.snapshot.publishedAcceptedFixes >= 3) await deps.nightly.publish();
     if (!resumeOnly) await nightLoop(config, mutableOptions, deps, deadline);
+    await deps.nightly.publish();
     const finishedAt = deps.now().toISOString();
     await record(runId, { kind: 'shift', outcome: 'finished' });
     await writeState(mutableOptions, { ...state, status: 'finished', updatedAt: finishedAt });
+    if (!resumeOnly) await (options.dependencies?.writeReports ?? writeMorningReports)(runId, deps.now(), path.join(runsDirectory(mutableOptions), runId));
     return runId;
   } catch (error) {
     const reason = errorText(error);
@@ -258,6 +282,7 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
 async function nightLoop(config: Config, options: CrewOptions, deps: CrewDependencies, deadline: number): Promise<void> {
   const completed = new Set<string>();
   while (deps.now().getTime() < deadline) {
+    if (!await deps.nightly.budget()) return;
     const issues = await deps.searchIssues(config.githubRepo);
     const jobs = (await deps.scout(issues, config)).filter((job) => !completed.has(job.issueKey));
     if (jobs.length === 0) {
@@ -266,6 +291,7 @@ async function nightLoop(config: Config, options: CrewOptions, deps: CrewDepende
     }
     for (const job of jobs) {
       if (deps.now().getTime() >= deadline) return;
+      if (!await deps.nightly.budget()) return;
       await executeJob(config, { ...job, runId: options.runId ?? 'current' }, options, deps);
       completed.add(job.issueKey);
     }

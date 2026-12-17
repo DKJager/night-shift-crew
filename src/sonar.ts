@@ -1,4 +1,4 @@
-import { loadConfig } from './config.js';
+import { loadConfig, type Config } from './config.js';
 
 export interface SonarIssue {
   key: string;
@@ -14,6 +14,19 @@ export interface SonarIssue {
 }
 
 export type QualityGateStatus = 'OK' | 'ERROR' | 'NOT_READY';
+export interface QualityGateCondition {
+  metricKey: string | null;
+  status: string;
+  comparator: string | null;
+  errorThreshold: string | null;
+  actualValue: string | null;
+}
+export interface QualityGateDetails {
+  status: QualityGateStatus;
+  conditions: QualityGateCondition[];
+  readAt: string;
+}
+export type SonarConfig = Pick<Config, 'sonarHost' | 'sonarToken'>;
 const PAGE_SIZE = 500;
 const API_RESULT_LIMIT = 10_000;
 let fetchImpl: typeof fetch = globalThis.fetch;
@@ -63,20 +76,29 @@ export async function searchIssues(projectKey: string, timeoutMs: number = 30_00
   return issues;
 }
 
-export async function getQualityGateStatus(projectKey: string, pullRequestId: string, timeoutMs: number = 30_000): Promise<QualityGateStatus> {
-  const { sonarHost, sonarToken } = loadConfig();
+export async function getQualityGateDetails(projectKey: string, pullRequestId: string, timeoutMs: number = 30_000, supplied?: SonarConfig): Promise<QualityGateDetails> {
+  const { sonarHost, sonarToken } = supplied ?? loadConfig();
   const url = new URL('/api/qualitygates/project_status', sonarHost);
   url.searchParams.set('projectKey', projectKey);
   url.searchParams.set('pullRequest', pullRequestId);
   try {
     const data = record(await request(url, sonarToken, timeoutMs));
-    const status = record(data.projectStatus).status;
-    if (status === 'OK') return 'OK';
-    if (status === 'ERROR') return 'ERROR';
-    if (status === undefined || status === 'NONE') return 'NOT_READY';
-    throw new Error(`Unknown SonarQube quality gate status: ${String(status)}`);
+    const projectStatus = record(data.projectStatus);
+    const value = projectStatus.status;
+    const status = value === 'OK' || value === 'ERROR' ? value : value === undefined || value === 'NONE' ? 'NOT_READY' : null;
+    if (status === null) throw new Error(`Unknown SonarQube quality gate status: ${String(value)}`);
+    const conditions = Array.isArray(projectStatus.conditions) ? projectStatus.conditions.map((condition) => {
+      const item = record(condition);
+      const optional = (field: string): string | null => typeof item[field] === 'string' ? item[field] : null;
+      return { metricKey: optional('metricKey'), status: optional('status') ?? 'NOT_READY', comparator: optional('comparator'), errorThreshold: optional('errorThreshold'), actualValue: optional('actualValue') };
+    }) : [];
+    return { status, conditions, readAt: new Date().toISOString() };
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith('SonarQube API error: 404 ')) return 'NOT_READY';
+    if (error instanceof Error && error.message.startsWith('SonarQube API error: 404 ')) return { status: 'NOT_READY', conditions: [], readAt: new Date().toISOString() };
     throw error;
   }
+}
+
+export async function getQualityGateStatus(projectKey: string, pullRequestId: string, timeoutMs: number = 30_000): Promise<QualityGateStatus> {
+  return (await getQualityGateDetails(projectKey, pullRequestId, timeoutMs)).status;
 }

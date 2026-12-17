@@ -19,6 +19,8 @@ export interface NightJob {
   issueKey: string;
   file: string;
   instruction: string;
+  rule?: string;
+  message?: string;
 }
 
 export interface ScoutResult {
@@ -54,7 +56,7 @@ export function selectSafeJobs(issues: readonly SonarIssue[], limit = 20): Scout
       continue;
     }
     if (jobs.length < limit) {
-      jobs.push({ issueKey: issue.key, file, instruction: `Fix ${issue.rule}: ${issue.message} in ${file}${issue.line > 0 ? ` near line ${issue.line}` : ''}. Change only this file and do not edit tests.` });
+      jobs.push({ issueKey: issue.key, rule: issue.rule, message: issue.message, file, instruction: `Fix ${issue.rule}: ${issue.message} in ${file}${issue.line > 0 ? ` near line ${issue.line}` : ''}. Change only this file and do not edit tests.` });
     }
   }
   return { jobs, rejected };

@@ -1,12 +1,16 @@
 // GitHub operations through the REST API
 import { loadConfig } from './config.js';
 
+export type GitHubConfig = Pick<import('./config.js').Config, 'githubOwner' | 'githubRepo' | 'githubToken'>;
+
 export interface PullRequest {
   number: number;
   title: string;
   state: string;
   merged_at: string | null;
   head: { ref: string };
+  html_url?: string | null;
+  body?: string | null;
 }
 
 export type PullRequestState = 'open' | 'merged' | 'closed';
@@ -20,8 +24,8 @@ export function setFetchImplementation(fetch: typeof globalThis.fetch): void {
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
-export async function findPullRequest(branchName: string, timeoutMs: number = 30000): Promise<PullRequest | null> {
-  const { githubOwner, githubRepo, githubToken } = loadConfig();
+export async function findPullRequest(branchName: string, timeoutMs: number = 30000, supplied?: GitHubConfig): Promise<PullRequest | null> {
+  const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
     const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls?state=all&head=${githubOwner}:${branchName}`;
     
@@ -52,9 +56,11 @@ export async function openPullRequest(
   branchName: string,
   title: string,
   body: string,
-  timeoutMs: number = 30000
+  timeoutMs: number = 30000,
+  baseBranch: string = 'main',
+  supplied?: GitHubConfig
 ): Promise<string> {
-  const { githubOwner, githubRepo, githubToken } = loadConfig();
+  const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
     const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls`;
     
@@ -70,7 +76,7 @@ export async function openPullRequest(
         title,
         body,
         head: branchName,
-        base: 'main'
+        base: baseBranch
       }),
       signal: AbortSignal.timeout(timeoutMs)
     });
@@ -89,8 +95,8 @@ export async function openPullRequest(
   }
 }
 
-export async function mergePullRequest(prNumber: string, timeoutMs: number = 60000): Promise<void> {
-  const { githubOwner, githubRepo, githubToken } = loadConfig();
+export async function mergePullRequest(prNumber: string, timeoutMs: number = 60000, supplied?: GitHubConfig): Promise<void> {
+  const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
   try {
     const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}/merge`;
     
@@ -114,5 +120,32 @@ export async function mergePullRequest(prNumber: string, timeoutMs: number = 600
   } catch (error) {
     if (error instanceof Error && error.name === 'TimeoutError') throw new Error(`GitHub API timeout after ${timeoutMs}ms`);
     throw new Error(`Failed to merge pull request: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+export async function updatePullRequest(
+  prNumber: string,
+  title: string,
+  body: string,
+  timeoutMs: number = 30000,
+  supplied?: GitHubConfig,
+): Promise<void> {
+  const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();
+  try {
+    const response = await fetchImpl(`${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls/${prNumber}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${githubToken}`,
+        Accept: 'application/vnd.github.v3+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'Night-Shift-Crew',
+      },
+      body: JSON.stringify({ title, body }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
+  } catch (error) {
+    if (error instanceof Error && error.name === 'TimeoutError') throw new Error(`GitHub API timeout after ${timeoutMs}ms`);
+    throw new Error(`Failed to update pull request: ${error instanceof Error ? error.message : String(error)}`);
   }
 }

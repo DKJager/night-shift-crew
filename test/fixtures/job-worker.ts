@@ -32,6 +32,8 @@ const dependencies: Partial<JobDependencies> = {
   checkDiffLimits: async (...args) => { await recordCall('checkDiffLimits', args); return { withinLimits: true, files: 1, lines: 4 }; },
   checkChangedFiles: async (...args) => { await recordCall('checkChangedFiles', args); return true; },
   getDiffStats: async (...args) => { await recordCall('getDiffStats', args); return { files: 1, lines: 4 }; },
+  getCommitSha: async () => '0123456789abcdef0123456789abcdef01234567',
+  updatePullRequest: async () => {},
   getDiff: async (...args) => { await recordCall('getDiff', args); return 'diff --git a/src/example.ts b/src/example.ts\n+const fixed = true;'; },
   branchExistsOnOrigin: async (...args) => { await recordCall('branchExistsOnOrigin', args); return false; },
   commit: async (...args) => { await recordCall('commit', args); },

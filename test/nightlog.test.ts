@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import { ok } from 'node:assert';
 import fs from 'fs/promises';
 import path from 'path';
+import { tmpdir } from 'node:os';
 import { logEvent, logHeartbeat, startHeartbeat, stopHeartbeat } from '../src/nightlog.js';
 import { getLogPath } from '../src/store.js';
 
@@ -50,6 +51,21 @@ test('logHeartbeat should write heartbeat to log file', async () => {
       await fs.unlink(testLogPath);
       await fs.rmdir(path.dirname(testLogPath));
     } catch {}
+  }
+});
+
+test('a custom runs directory receives the log and heartbeat', async () => {
+  const directory = await fs.mkdtemp(path.join(tmpdir(), 'nightlog-custom-'));
+  const heartbeat = startHeartbeat('run', 0.001, directory);
+  try {
+    await logEvent('run', null, 'quality_budget', 'No new jobs', directory);
+    await logHeartbeat('run', directory);
+    const log = await fs.readFile(path.join(directory, 'run', 'night-shift.log'), 'utf8');
+    ok(log.includes('quality_budget: No new jobs'));
+    ok(log.includes('HEARTBEAT: Still working'));
+  } finally {
+    stopHeartbeat(heartbeat);
+    await fs.rm(directory, { recursive: true, force: true });
   }
 });
 

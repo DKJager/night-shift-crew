@@ -4,6 +4,7 @@ import {
   findPullRequest, 
   openPullRequest, 
   mergePullRequest,
+  updatePullRequest,
   setFetchImplementation 
 } from '../src/github.js';
 
@@ -121,6 +122,20 @@ test('openPullRequest should create a new pull request', async () => {
   
   const prNumber = await openPullRequest('fix-branch', 'Fix issue', 'This fixes the issue');
   equal(prNumber, '456');
+});
+
+test('nightly PRs target their requested base and updates use PATCH on the same PR', async () => {
+  const requests: Array<{ url: string; options: { method: string; body: string } }> = [];
+  setFetchImplementation((async (url: string, options: { method: string; body: string }) => {
+    requests.push({ url, options });
+    return { ok: true, json: async () => ({ number: 44, title: 'Night', state: 'open', head: { ref: 'night/2026-04-02' } }) };
+  }) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  equal(await openPullRequest('night/2026-04-02', 'Night', 'Human sign-off', 5000, 'main'), '44');
+  await updatePullRequest('44', 'Night updated', 'Evidence updated', 5000);
+  equal(JSON.parse(requests[0]!.options.body).base, 'main');
+  equal(requests[1]!.url, 'https://api.github.com/repos/test-owner/test-repo/pulls/44');
+  equal(requests[1]!.options.method, 'PATCH');
+  equal(JSON.parse(requests[1]!.options.body).body, 'Evidence updated');
 });
 
 test('mergePullRequest should merge an existing pull request', async () => {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { deepEqual, equal, rejects } from 'node:assert';
-import { searchIssues, getQualityGateStatus, setFetchImplementation } from '../src/sonar.js';
+import { searchIssues, getQualityGateStatus, getQualityGateDetails, setFetchImplementation } from '../src/sonar.js';
 
 // Store original env
 const originalEnv = process.env;
@@ -132,6 +132,14 @@ test('missing and NONE gates are NOT_READY, not ERROR', async () => {
   equal(await getQualityGateStatus('test-project', '123'), 'NOT_READY');
   setFetchImplementation((async () => ({ ok: false, status: 404, statusText: 'Not Found' })) as unknown as Parameters<typeof setFetchImplementation>[0]);
   equal(await getQualityGateStatus('test-project', '123'), 'NOT_READY');
+});
+
+test('gate details expose every condition and a real observation timestamp', async () => {
+  setFetchImplementation((async () => ({ ok: true, json: async () => ({ projectStatus: { status: 'OK', conditions: [{ metricKey: 'new_coverage', status: 'OK', comparator: 'LT', errorThreshold: '80', actualValue: '95' }] } }) })) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  const gate = await getQualityGateDetails('test-project', '44');
+  equal(gate.status, 'OK');
+  deepEqual(gate.conditions, [{ metricKey: 'new_coverage', status: 'OK', comparator: 'LT', errorThreshold: '80', actualValue: '95' }]);
+  equal(Number.isFinite(Date.parse(gate.readAt)), true);
 });
 
 test('getQualityGateStatus should throw error on API failure', async () => {

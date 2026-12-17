@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, rm, writeFile } from 'node:fs/promises';
 import {
   AgentWorkflowRunner,
   FileOmegaDurableTaskJournalStore,
@@ -26,9 +26,14 @@ import { logEvent } from './nightlog.js';
 import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.js';
 import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
-import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists } from './git.js';
-import { findPullRequest, mergePullRequest, openPullRequest, type PullRequest, type PullRequestState } from './github.js';
-import { getQualityGateStatus, type QualityGateStatus } from './sonar.js';
+import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists } from './git.js';
+import { findPullRequest, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
+import { getQualityGateDetails, type QualityGateStatus } from './sonar.js';
+import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
+
+function defaultNightlyBranch(): string {
+  return `night/${new Date().toISOString().slice(0, 10)}`;
+}
 
 export type JobInput = NightJob & { runId: string };
 export type JobStatus = 'merged' | 'left_open' | 'dropped';
@@ -52,6 +57,7 @@ export type PublishResult = {
   prNumber: string;
   createdPullRequest: boolean;
   prState: PullRequestState;
+  prUrl: string | null;
 };
 export type JobCheckpoint = {
   version: 1;
@@ -72,25 +78,29 @@ export interface JobDependencies {
   readonly repositoryDir: string;
   readonly worktreeDir: string;
   readonly projectKey: string;
+  readonly repositoryUrl: string;
+  readonly baseBranch: string;
   readonly runTirion: (promptFile: string, timeoutMs: number, cwd: string) => Promise<TirionResult>;
   readonly runPrepareCommand: (command: string, timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly runTests: (timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) => Promise<{ withinLimits: boolean; files: number; lines: number }>;
   readonly checkChangedFiles: (timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly addWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
-  readonly createWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
+  readonly createWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string, baseBranch: string) => Promise<void>;
   readonly worktreeExists: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
   readonly removeWorktree: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly pruneWorktrees: (timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly getDiffStats: (timeoutMs: number, cwd: string) => Promise<{ files: number; lines: number }>;
   readonly getDiff: (timeoutMs: number, cwd: string) => Promise<string>;
   readonly branchExistsOnOrigin: (branch: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
+  readonly getCommitSha?: (timeoutMs: number, cwd: string) => Promise<string>;
+  readonly updatePullRequest?: (prNumber: string, title: string, body: string, timeoutMs: number) => Promise<void>;
   readonly commit: (message: string, timeoutMs: number, cwd: string) => Promise<void>;
   readonly push: (branch: string, timeoutMs: number, cwd: string) => Promise<void>;
   readonly findPullRequest: (branch: string, timeoutMs: number) => Promise<PullRequest | string | null>;
-  readonly openPullRequest: (branch: string, title: string, body: string, timeoutMs: number) => Promise<string>;
+  readonly openPullRequest: (branch: string, title: string, body: string, timeoutMs: number, baseBranch: string) => Promise<string>;
   readonly mergePullRequest: (prNumber: string, timeoutMs: number) => Promise<void>;
-  readonly getQualityGateStatus: (projectKey: string, prNumber: string, timeoutMs: number) => Promise<QualityGateStatus | boolean>;
+  readonly getQualityGateStatus: (projectKey: string, prNumber: string, timeoutMs: number) => Promise<import('./sonar.js').QualityGateDetails | QualityGateStatus | boolean>;
   readonly sleep: (milliseconds: number) => Promise<void>;
   readonly gatePolls: number;
   readonly gateIntervalMs: number;
@@ -104,6 +114,7 @@ export type JobOptions = {
   projectKey?: string;
   checkpointDir?: string;
   effectsPath?: string;
+  baseBranch?: string;
   providers?: readonly ModelProvider[];
   dependencies?: Partial<JobDependencies>;
 };
@@ -182,6 +193,8 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     repositoryDir: options.repositoryDir ?? process.cwd(),
     worktreeDir: options.worktreeDir ?? path.join(directory, 'worktrees', input.issueKey),
     projectKey: options.projectKey ?? config.githubRepo,
+    repositoryUrl: `https://github.com/${config.githubOwner}/${config.githubRepo}`,
+    baseBranch: options.baseBranch ?? defaultNightlyBranch(),
     runTirion,
     runPrepareCommand,
     runTests,
@@ -195,12 +208,16 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     getDiffStats,
     getDiff,
     branchExistsOnOrigin,
+    getCommitSha,
+    updatePullRequest: (prNumber, title, body, timeoutMs) => updatePullRequest(prNumber, title, body, timeoutMs, {
+      githubOwner: config.githubOwner, githubRepo: config.githubRepo, githubToken: config.githubToken,
+    }),
     commit,
     push,
     findPullRequest,
     openPullRequest,
     mergePullRequest,
-    getQualityGateStatus,
+    getQualityGateStatus: getQualityGateDetails,
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
     gatePolls: 60,
     gateIntervalMs: 60_000,
@@ -230,6 +247,7 @@ function readPublish(value: unknown): PublishResult {
     prNumber: text(publish.prNumber),
     createdPullRequest: publish.createdPullRequest === true,
     prState: publish.prState === 'merged' || publish.prState === 'closed' ? publish.prState : 'open',
+    prUrl: typeof publish.prUrl === 'string' ? publish.prUrl : null,
   };
 }
 
@@ -258,7 +276,7 @@ async function prepareWorktree(deps: JobDependencies, input: JobInput): Promise<
   } catch (error) {
     if (await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) return;
     await removeLeftoverWorktree(deps, input);
-    await deps.createWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);
+    await deps.createWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir, `origin/${deps.baseBranch}`);
     await logEvent(input.runId, input.issueKey, 'pick', `Created new branch after add failed: ${errorText(error)}`);
   }
 }
@@ -289,18 +307,19 @@ async function commitAndPush(deps: JobDependencies, input: JobInput, effect: Out
 async function publishChange(deps: JobDependencies, input: JobInput, effect: OutsideEffect): Promise<PublishResult> {
   const branch = branchForIssue(input.issueKey);
   const existing = asPullRequest(await deps.findPullRequest(branch, deps.timeoutMs));
-  if (existing !== null) return { branch, prNumber: String(existing.number), createdPullRequest: false, prState: pullRequestState(existing) };
+  if (existing !== null) return { branch, prNumber: String(existing.number), createdPullRequest: false, prState: pullRequestState(existing), prUrl: existing.html_url ?? `${deps.repositoryUrl}/pull/${existing.number}` };
   await commitAndPush(deps, input, effect);
   const prNumber = await effect('open_pull_request', async () => {
     const alreadyOpen = asPullRequest(await deps.findPullRequest(branch, deps.timeoutMs));
     return alreadyOpen === null ? await deps.openPullRequest(
       branch,
       `Fix SonarQube issue ${input.issueKey}`,
-      `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge.`,
+      `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge into ${deps.baseBranch}.`,
       deps.timeoutMs,
+      deps.baseBranch,
     ) : String(alreadyOpen.number);
   });
-  return { branch, prNumber, createdPullRequest: true, prState: 'open' };
+  return { branch, prNumber, createdPullRequest: true, prState: 'open', prUrl: `${deps.repositoryUrl}/pull/${prNumber}` };
 }
 
 async function mergeChange(deps: JobDependencies, input: JobInput, prNumber: string): Promise<void> {
@@ -331,16 +350,20 @@ async function checkChange(config: Config, deps: JobDependencies): Promise<Check
   return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText };
 }
 
-async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<boolean> {
+async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<{ passed: boolean; status: QualityGateStatus | null; readAt: string | null }> {
   const publish = readPublish(value);
-  if (publish.prState === 'merged') return true;
+  if (publish.prState === 'merged') return { passed: true, status: null, readAt: null };
+  let latest: QualityGateStatus | null = null;
+  let readAt: string | null = null;
   for (let poll = 0; poll < deps.gatePolls; poll += 1) {
-    const status = await deps.getQualityGateStatus(deps.projectKey, publish.prNumber, deps.timeoutMs);
-    if (status === 'OK' || status === true) return true;
+    const observation = await deps.getQualityGateStatus(deps.projectKey, publish.prNumber, deps.timeoutMs);
+    latest = typeof observation === 'object' ? observation.status : observation === true ? 'OK' : observation === false ? 'NOT_READY' : observation;
+    readAt = typeof observation === 'object' ? observation.readAt : new Date().toISOString();
+    if (latest === 'OK') return { passed: true, status: latest, readAt };
     if (poll + 1 < deps.gatePolls) await deps.sleep(deps.gateIntervalMs);
   }
   await logEvent(input.runId, input.issueKey, 'gate', 'Quality gate did not pass before the polling deadline.');
-  return false;
+  return { passed: false, status: latest, readAt };
 }
 
 function parseJsonText(value: unknown): unknown {
@@ -423,6 +446,8 @@ export type ToolContext = {
   record: EffectRecorder;
   effect?: OutsideEffect;
   effectsPath: string;
+  evidence?: EvidenceBundle;
+  evidenceDirectory?: string;
 };
 
 function jobTool(name: string, description: string, inputSchema: JsonObject, execute: (value: JsonObject) => Promise<JsonObject>, idempotent = true): ToolDefinition {
@@ -445,6 +470,10 @@ function runTool(name: string, context: ToolContext, execute: () => Promise<Json
 
 export function createJobTools(context: ToolContext, providers?: readonly ModelProvider[]): JobTools {
   const { config, input, deps, record } = context;
+  const evidence = context.evidence ?? initialEvidence(input, deps.baseBranch, config.reviewerModel, config.reviewerModelMaker);
+  evidence.tests.prepareCommand = config.prepareCommand ?? null;
+  const evidenceDirectory = context.evidenceDirectory ?? path.dirname(context.effectsPath);
+  const save = async (): Promise<void> => saveEvidence(evidenceDirectory, evidence);
   const effect: OutsideEffect = context.effect ?? (async (_name, execute) => execute());
   const promptFile = path.join(path.dirname(context.effectsPath), `${input.issueKey}.tirion-prompt.txt`);
   const tirion = jobTool('run_tirion', 'Have Tirion make the requested fix in its isolated worktree. This is the only code-changing operation.', {
@@ -461,6 +490,8 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
       if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files === 0) return execute();
       return { exitCode: 0, summary: 'Recovered file changes from the interrupted Tirion run.', sessionId: '' };
     });
+    evidence.tirion = { sessionId: result.sessionId || null, summary: result.summary };
+    await save();
     await record('fix', result.exitCode === 0 ? 'succeeded' : 'failed', result.summary);
     if (result.exitCode !== 0) throw new Error(`Tirion failed with exit code ${result.exitCode}.`);
     if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files === 0) {
@@ -484,22 +515,35 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
   }, async (value) => {
     if (readTirionResult(value.fix) === null) throw new Error('Fix did not produce a successful Tirion tool result.');
     const result = await checkChange(config, deps);
+    evidence.diff = { files: result.files, changedLines: result.lines };
+    evidence.tests = { command: 'npm test', prepareCommand: config.prepareCommand ?? null, passed: result.testsPassed, detail: result.reason };
+    await save();
     await record('check', 'succeeded');
     return { ...result, outcome: 'succeeded' };
   });
-  const publish = runTool('publish', context, async () => ({ ...await publishChange(deps, input, effect), outcome: 'succeeded' }), false);
+  const publish = runTool('publish', context, async () => {
+    const result = await publishChange(deps, input, effect);
+    evidence.pullRequest = { number: Number(result.prNumber), url: result.prUrl, head: result.branch, base: deps.baseBranch };
+    evidence.commitSha = await deps.getCommitSha?.(deps.timeoutMs, deps.worktreeDir) ?? null;
+    await save();
+    return { ...result, outcome: 'succeeded' };
+  }, false);
   const gate = jobTool('gate', 'Poll the SonarQube pull-request quality gate until it passes or the polling deadline expires.', {
     publish: { type: 'object' },
   }, async (value) => {
-    const passed = await waitForGate(deps, input, value.publish);
-    await record('gate', 'succeeded', passed ? 'OK' : 'not OK');
-    return { passed, outcome: 'succeeded' };
+    const result = await waitForGate(deps, input, value.publish);
+    evidence.qualityGate = { status: result.status, readAt: result.readAt };
+    await save();
+    await record('gate', 'succeeded', result.status ?? 'not read');
+    return { ...result, outcome: 'succeeded' };
   });
   const settle = jobTool('settle', 'Apply all four merge conditions and settle the pull request.', {
     checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, prState: { type: ['string', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
   }, async (value) => {
     const checks = readCheck(value.checks);
     const review = parseJsonText(value.review);
+    const reviewed = readReviewDecision(review);
+    Object.assign(evidence.reviewer, reviewEvidence(reviewed, checks.passed && validReview(review)));
     const result = text(value.prState) === 'merged'
       ? { status: 'merged' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), prNumber: text(value.prNumber), reason: 'Pull request was already merged.' }
       : settleJob({
@@ -508,14 +552,18 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
       prNumber: text(value.prNumber),
       checks,
       qualityGateOk: value.qualityGateOk === true,
-      review: readReviewDecision(review),
+      review: reviewed,
       reviewValid: checks.passed && validReview(review),
     });
     if (checks.passed) await record('review', validReview(review) ? (object(review).approved === true ? 'approved' : 'rejected') : 'failed');
     if (result.status === 'merged') {
       await effect('merge', () => mergeChange(deps, input, result.prNumber ?? ''));
     }
+    evidence.outcome = result.status;
+    evidence.reason = result.reason;
+    await save();
     await effect('cleanup', () => removeLeftoverWorktree(deps, input));
+    await save();
     await record('settle', result.status, result.reason);
     await logEvent(input.runId, input.issueKey, 'settle', `${result.status}: ${result.reason}`);
     return { ...result, prNumber: result.prNumber ?? null };
@@ -581,6 +629,13 @@ export async function saveCheckpoint(directory: string, jobId: string, input: Jo
     timestamp: new Date().toISOString(), ...(result === undefined ? {} : { result }),
   };
   await writeJsonFile(checkpointPath(jobId, directory), saved);
+  const evidence = await readEvidence(directory, input, defaultNightlyBranch(), '', '');
+  evidence.checkpoints[checkpointEvidenceKey(event.checkpoint)] = event.checkpoint.createdAt;
+  await saveEvidence(directory, evidence);
+}
+
+function checkpointEvidenceKey(checkpoint: AgentWorkflowCheckpoint): string {
+  return `${checkpoint.phase}:${checkpoint.superstep}:${checkpoint.id}`;
 }
 
 function finalResult(saved: JobCheckpoint): JobResult | undefined {
@@ -614,14 +669,20 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
   try { saved = await readJsonFile<JobCheckpoint>(checkpointPath(input.issueKey, directory)); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Cannot resume job checkpoint: ${errorText(error)}`);
   }
+  let completed: JobResult | undefined;
   if (saved !== undefined) {
     if (JSON.stringify(saved.input) !== JSON.stringify(input)) throw new Error('Checkpoint input does not match this job.');
-    const result = finalResult(saved);
-    if (result !== undefined) return { result, resumed: true };
+    completed = finalResult(saved);
   }
+  const evidence = await readEvidence(directory, input, options.baseBranch ?? defaultNightlyBranch(), config.reviewerModel, config.reviewerModelMaker);
+  if (saved !== undefined) evidence.checkpoints[checkpointEvidenceKey(saved.checkpoint)] ??= saved.checkpoint.createdAt;
   const deps = defaultDependencies(config, input, options);
+  evidence.pullRequest.base = deps.baseBranch;
+  await saveEvidence(directory, evidence);
+  await refreshEvidencePr(deps, input, effectsPath, evidence, completed);
+  if (completed !== undefined) return { result: completed, resumed: true };
   const tools = createJobTools({
-    config, input, deps, record: effectRecorder(effectsPath, input),
+    config, input, deps, record: effectRecorder(effectsPath, input), evidence,
     effect: durableOutsideEffect(effectsPath, input), effectsPath,
   }, options.providers);
   const workflow = defineJobWorkflow(tools);
@@ -645,8 +706,23 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
   const result = readJobResult(run.output);
   const checkpoint = run.checkpoints.at(-1);
   if (checkpoint === undefined || workflowRunId === undefined) throw new Error('Job finished without a durable checkpoint.');
+  for (const item of run.checkpoints) evidence.checkpoints[checkpointEvidenceKey(item)] = item.createdAt;
   await writeJsonFile(checkpointPath(input.issueKey, directory), {
     version: 1, jobId: input.issueKey, input, workflowRunId, checkpoint, timestamp: new Date().toISOString(), result,
   } satisfies JobCheckpoint);
+  await saveEvidence(directory, evidence);
+  await refreshEvidencePr(deps, input, effectsPath, evidence, result);
   return { result, resumed: saved !== undefined, run };
+}
+
+async function refreshEvidencePr(deps: JobDependencies, input: JobInput, effectsPath: string, evidence: EvidenceBundle, result: JobResult | undefined): Promise<void> {
+  const prNumber = result?.prNumber ?? (evidence.pullRequest.number === null ? undefined : String(evidence.pullRequest.number));
+  if (prNumber === undefined || prNumber === '' || deps.updatePullRequest === undefined) return;
+  const title = `Fix SonarQube issue ${input.issueKey}`;
+  const body = evidenceSummary(evidence);
+  const update = async (): Promise<void> => { await deps.updatePullRequest?.(prNumber, title, body, deps.timeoutMs); };
+  await durableOutsideEffect(effectsPath, input)('update_evidence', update, async () => {
+    const existing = asPullRequest(await deps.findPullRequest(branchForIssue(input.issueKey), deps.timeoutMs));
+    if (existing?.body !== body) await update();
+  });
 }
