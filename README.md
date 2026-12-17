@@ -1,2 +1,172 @@
-# night-shift-crew
+# Night Shift Crew
+
 Omega agents that pay down SonarQube tech debt overnight. Tirion writes every fix. Nothing merges until the quality gate passes.
+
+## What It Does
+
+The Night Shift Crew is a team of AI agents that automatically fixes SonarQube issues in your codebase overnight. It consists of four specialized agents working together:
+
+1. **Scout** - Finds and prioritizes safe, small SonarQube issues that can be fixed automatically
+2. **Fixer** - Turns issues into precise code changes using Tirion
+3. **Reviewer** - Independently reviews each fix to ensure quality
+4. **Reporter** - Generates a morning report summarizing the night's work
+
+Every code change is produced by Tirion in its own git worktree. Nothing merges unless all four conditions are met:
+1. The target repository's tests pass
+2. The diff is within allowed size limits
+3. The SonarQube quality gate for that pull request is OK
+4. An independent reviewer (using a different model maker than the fixer) approves the change
+
+Everything else is left as an open pull request or dropped, and is listed in the morning report.
+
+## How the Tools Work Together
+
+The Night Shift Crew implements a robust workflow with clear separation of concerns:
+
+### The Four Agents
+
+- **Scout**: Reads open SonarQube issues, ranks safe candidates, and creates a job list
+- **Fixer**: Uses Tirion to implement precise fixes for each job - has no direct file-editing capabilities
+- **Reviewer**: A completely independent model that reviews diffs and test results to approve or reject fixes
+- **Reporter**: Generates factual morning reports from the ledger
+
+### Crash-Safe Workflow
+
+Each job follows a checkpointed workflow:
+```
+pick → fix (Tirion) → check → publish → gate → review → settle
+```
+
+Every step is checkpointed to disk, and outside effects are idempotent and recorded. The system can resume from any point after a crash without repeating work.
+
+### Safety Rules
+
+- All agents are from Omega (`@future-agi/omega-core`)
+- Fixer and reviewer must use models from different makers (e.g., OpenAI vs Anthropic)
+- Every code change is made by Tirion, never by agents directly
+- Tests must pass in the target repository
+- Changes are limited in size (files and lines changed)
+- Quality gates must pass before merging
+- Independent review is mandatory
+
+## Setup
+
+1. Copy `.env.example` to `.env` and configure all required environment variables:
+
+```bash
+# SonarQube Cloud settings
+SONAR_HOST=https://sonarqube.example.com
+SONAR_TOKEN=your_sonarqube_token
+
+# GitHub settings
+GITHUB_TOKEN=your_github_token
+GITHUB_OWNER=your_github_owner
+GITHUB_REPO=your_github_repo
+
+# Omega settings
+OMEGA_API_KEY=your_omega_api_key
+OMEGA_MODEL_ENDPOINT=https://api.openai.com/v1
+SCOUT_MODEL=openai/gpt-4o-mini
+FIXER_MODEL=openai/gpt-4o-mini
+REVIEWER_MODEL=anthropic/claude-sonnet-4-5
+REPORTER_MODEL=openai/gpt-4o-mini
+FIXER_MODEL_MAKER=openai
+REVIEWER_MODEL_MAKER=anthropic
+
+# Tirion settings
+TIRION_ACCESS_TOKEN=your_tirion_token
+
+# Limits
+MAX_HOURS=8
+MAX_FILES_PER_CHANGE=10
+MAX_LINES_PER_CHANGE=100
+```
+
+2. Install dependencies:
+```bash
+npm install
+```
+
+## Running
+
+Start a night shift:
+```bash
+npm start
+```
+
+Resume a shift after a crash:
+```bash
+npm run resume
+```
+
+Generate a morning report:
+```bash
+npm run report
+```
+
+Check shift status:
+```bash
+npm run status
+```
+
+## Pull-The-Plug Test
+
+The system includes a robust SIGKILL resilience test that simulates abrupt termination during a job review. The test confirms that:
+
+1. Work resumes properly from the last checkpoint
+2. Finished steps are never repeated
+3. Effects are applied exactly once
+4. The workflow completes correctly after recovery
+
+This ensures that the Night Shift Crew can handle unexpected interruptions gracefully.
+
+## Morning Report
+
+Each morning, the Reporter generates a factual summary including:
+- Shift times and hours worked
+- Jobs attempted, merged, left open, or dropped
+- Reasons for each decision
+- Issues closed
+- Quality gate status
+- Model token usage
+- Disagreements between fixer and reviewer
+- "Needs you" items requiring human attention
+
+## Safety Rules
+
+- Agents never edit code themselves - every change comes from Tirion
+- All four merge conditions must be satisfied
+- Fixer and reviewer use different model makers
+- Changes are size-limited and restricted to specific file types
+- Tokens only come from environment variables
+- Every child process has a timeout
+- New code coverage must be at least 80%
+- No weakening of SonarQube rules or gates
+
+## Technology Stack
+
+- **Agent Framework**: Omega Core (@future-agi/omega-core)
+- **Language**: TypeScript (ESM modules)
+- **Runtime**: Node.js ≥ 22.18
+- **Type Checking**: TypeScript with strict settings
+- **Testing**: Built-in Node.js test runner with coverage
+- **Configuration**: Zod for validation
+- **Git Operations**: Native git command execution
+- **API Clients**: Custom clients for SonarQube and GitHub
+
+## Tools Used
+
+- **Primary Tool**: Tirion for all code changes
+- **Agent Framework**: Omega Core (@future-agi/omega-core)
+- **Coordination**: Claude for specification and coordination
+- **Validation**: Zod for configuration and input validation
+- **Testing**: Node.js built-in test framework
+- **Coverage**: c8 for code coverage reporting
+
+## Limits
+
+- Maximum shift duration: Configurable via `MAX_HOURS` (default: 8 hours)
+- Maximum files per change: Configurable via `MAX_FILES_PER_CHANGE` (default: 10)
+- Maximum lines per change: Configurable via `MAX_LINES_PER_CHANGE` (default: 100)
+- Only fixes SonarQube issues in one target repository
+- Only processes safe, single-file issues identified by the Scout
