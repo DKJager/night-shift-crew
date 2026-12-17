@@ -8,6 +8,7 @@
     "test": "c8 --reporter=lcov --reporter=text node --import tsx --test test/**/*.test.ts",
     "typecheck": "tsc --noEmit",
     "chaos": "node --import tsx src/chaos.ts",
+    "exam": "node --import tsx src/exam.ts",
     "start": "node --import tsx src/cli.ts"
   },
   "keywords": [],

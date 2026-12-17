@@ -120,6 +120,15 @@ Check shift status:
 npm run status
 ```
 
+## Reviewer Exam
+
+Run the good and subtly wrong fixes in `test/fixtures/reviewer-cases.md` through the configured reviewer:
+```bash
+npm run exam
+```
+
+The command prints how many bad fixes were caught and good fixes rejected, with the reviewer model id and measurement date. It writes the measured result and per-case decisions to `docs/reviewer-exam.json`. An unparseable case or invalid reviewer response fails the exam. This command calls a model, so it is not part of `npm test`.
+
 ## Pull-The-Plug Test
 
 The system includes a robust SIGKILL resilience test that simulates abrupt termination during a job review. The test confirms that:
