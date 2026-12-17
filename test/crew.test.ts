@@ -1,0 +1,170 @@
+import { deepEqual, equal, ok, rejects } from 'node:assert';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import type { ModelRequest } from '@future-agi/omega-core';
+import { functionModel } from '@future-agi/omega-core/testing';
+import type { Config } from '../src/config.js';
+import { currentShift, ledgerModelProvider, resumeNightShift, runNightShift, type CrewOptions } from '../src/crew.js';
+import type { JobCheckpoint, JobExecution, JobInput, JobOptions } from '../src/job.js';
+import type { LedgerEntry } from '../src/report.js';
+import type { SonarIssue } from '../src/sonar.js';
+
+const config: Config = {
+  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
+  omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1', scoutModel: 'scout', fixerModel: 'fixer', reviewerModel: 'reviewer', reporterModel: 'reporter',
+  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', tirionAccessToken: 'tirion-token', maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 10,
+};
+const input: JobInput = { runId: 'old-run', issueKey: 'S1', file: 'src/a.ts', instruction: 'Fix it.' };
+const result: JobExecution = { result: { status: 'left_open', issueKey: 'S1', branch: 'crew/S1', reason: 'Gate is not OK.', prNumber: '7' }, resumed: true };
+const issue: SonarIssue = { key: 'S1', rule: 'ts:S1', component: 'repo:src/a.ts', project: 'repo', line: 1, message: 'Fix it.', status: 'OPEN', hash: 'x', creationDate: '2026-01-01', updateDate: '2026-01-01' };
+
+type DependencyOverrides = NonNullable<CrewOptions['dependencies']>;
+
+function harness(overrides: DependencyOverrides = {}) {
+  const calls: Array<{ name: string; args: unknown[] }> = [];
+  const recorded: LedgerEntry[] = [];
+  let time = Date.parse('2026-04-02T00:00:00.000Z');
+  const now = () => new Date(time);
+  const dependencies: DependencyOverrides = {
+    searchIssues: async (...args) => { calls.push({ name: 'searchIssues', args }); return [issue]; },
+    scout: async (...args) => { calls.push({ name: 'scout', args }); return [{ issueKey: 'S2', file: 'src/b.ts', instruction: 'Fix B.' }]; },
+    runJob: async (...args) => { calls.push({ name: 'runJob', args }); return { ...result, result: { ...result.result, issueKey: args[1].issueKey } }; },
+    now,
+    sleep: async (...args) => { calls.push({ name: 'sleep', args }); time += args[0]; },
+    rescanIntervalMs: 60_000,
+    record: async (...args) => { calls.push({ name: 'record', args }); recorded.push(args[1]); },
+    log: async (...args) => { calls.push({ name: 'log', args }); },
+    ...overrides,
+  };
+  return { calls, recorded, dependencies };
+}
+
+async function checkpoint(directory: string, finished = false): Promise<JobCheckpoint> {
+  const saved = {
+    version: 1, jobId: input.issueKey, input, workflowRunId: 'workflow-1', timestamp: '2026-04-01T23:00:00.000Z',
+    checkpoint: {
+      id: 'checkpoint-1', phase: finished ? 'finished' : 'after_superstep', superstep: 3, createdAt: '2026-04-01T23:00:00.000Z',
+      completedNodeIds: ['input', 'pick', 'fix'], scheduledNodeIds: [], matchedEdgeIds: [], nextNodeIds: finished ? [] : ['check'],
+      state: { input: { ...input }, nodes: {} },
+    },
+    ...(finished ? { result: result.result } : {}),
+  } as JobCheckpoint;
+  await mkdir(path.join(directory, input.runId), { recursive: true });
+  await writeFile(path.join(directory, input.runId, 'S1.checkpoint.json'), JSON.stringify(saved), 'utf8');
+  return saved;
+}
+
+function options(directory: string, dependencies: DependencyOverrides): CrewOptions {
+  return { runId: 'night-run', runsDir: directory, providers: [], dependencies };
+}
+
+test('resume is first: an unfinished checkpoint runs before scouting, with exact arguments', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-resume-first-'));
+  try {
+    const saved = await checkpoint(directory);
+    const { calls, dependencies } = harness({
+      runJob: async (...args) => {
+        calls.push({ name: 'runJob', args });
+        if (args[1].issueKey === 'S2') dependencies.now = () => new Date('2026-04-02T01:00:00.000Z');
+        return { ...result, result: { ...result.result, issueKey: args[1].issueKey } };
+      },
+    });
+    await runNightShift(config, options(directory, dependencies));
+    const work = calls.filter((call) => ['runJob', 'searchIssues', 'scout'].includes(call.name));
+    equal(work[0]?.name, 'runJob');
+    equal(calls.filter((call) => call.name === 'runJob').length, 2);
+    ok(work.findIndex((call) => call.name === 'searchIssues') > work.findIndex((call) => call.name === 'runJob'));
+    deepEqual(calls.find((call) => call.name === 'runJob')?.args.slice(0, 2), [config, input]);
+    const resume = calls.find((call) => call.name === 'record' && (call.args[1] as LedgerEntry).kind === 'resume');
+    deepEqual(resume?.args, ['old-run', { timestamp: '2026-04-02T00:00:00.000Z', kind: 'resume', outcome: 'started', issueKey: 'S1', location: 'S1: check' }]);
+    const firstJob = calls.find((call) => call.name === 'runJob')?.args[2] as JobOptions;
+    deepEqual(firstJob.checkpointDir, path.join(directory, 'old-run'));
+    equal(saved.checkpoint.nextNodeIds[0], 'check');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('finished checkpoints are not repeated and jobs execute one at a time', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-serial-'));
+  try {
+    await checkpoint(directory, true);
+    let active = 0;
+    let maxActive = 0;
+    const { calls, dependencies } = harness({ runJob: async (...args) => {
+      const job = args[1];
+      calls.push({ name: 'runJob', args });
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      dependencies.now = () => new Date('2026-04-02T01:00:00.000Z');
+      return { result: { ...result.result, issueKey: job.issueKey }, resumed: false };
+    } });
+    await runNightShift(config, options(directory, dependencies));
+    equal(calls.filter((call) => call.name === 'runJob').length, 1);
+    equal(maxActive, 1);
+    const state = JSON.parse(await readFile(path.join(directory, 'current.json'), 'utf8')) as { runId: string; status: string };
+    deepEqual(state, { runId: 'night-run', startedAt: '2026-04-02T00:00:00.000Z', status: 'finished', updatedAt: '2026-04-02T01:00:00.000Z' });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('an empty scout list sleeps and rescans until the shift deadline', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-rescan-'));
+  try {
+    let time = Date.parse('2026-04-02T00:00:00.000Z');
+    let scans = 0;
+    const { calls, dependencies } = harness({
+      now: () => new Date(time),
+      searchIssues: async () => [],
+      scout: async () => { scans += 1; return []; },
+      sleep: async (...args) => { calls.push({ name: 'sleep', args }); time += args[0]; },
+    });
+    await runNightShift(config, options(directory, dependencies));
+    equal(scans, 60);
+    deepEqual(calls.filter((call) => call.name === 'sleep').map((call) => call.args), Array.from({ length: 60 }, () => [60_000]));
+    equal(calls.some((call) => call.name === 'runJob'), false);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('resume-only runs recovery before finishing, never scouts, and writes timestamped ledger entries', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-resume-only-'));
+  try {
+    await checkpoint(directory);
+    const { calls, dependencies } = harness();
+    delete dependencies.record;
+    await resumeNightShift(config, options(directory, dependencies));
+    deepEqual(calls.filter((call) => ['runJob', 'searchIssues', 'scout'].includes(call.name)).map((call) => call.name), ['runJob']);
+    const entries = (await readFile(path.join(directory, 'old-run', 'ledger.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as LedgerEntry);
+    deepEqual(entries.map((entry) => [entry.kind, entry.outcome]), [['resume', 'started'], ['job', 'tried'], ['job', 'left_open'], ['resume', 'finished']]);
+    ok(entries.every((entry) => entry.timestamp === '2026-04-02T00:00:00.000Z'));
+    deepEqual(await currentShift(options(directory, dependencies)), { runId: 'night-run', startedAt: '2026-04-02T00:00:00.000Z', status: 'finished', updatedAt: '2026-04-02T00:00:00.000Z' });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('job failures are recorded with their reason and stop the shift honestly', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-failure-'));
+  try {
+    const { calls, recorded, dependencies } = harness({ runJob: async () => { throw new Error('worker unavailable'); } });
+    await rejects(runNightShift(config, options(directory, dependencies)), /worker unavailable/);
+    deepEqual(calls.find((call) => call.name === 'searchIssues')?.args, [config.githubRepo]);
+    deepEqual(calls.find((call) => call.name === 'scout')?.args, [[issue], config]);
+    equal(recorded.some((entry) => entry.kind === 'job' && entry.outcome === 'failed' && entry.reason === 'worker unavailable'), true);
+    equal(recorded.some((entry) => entry.kind === 'crash' && entry.reason === 'worker unavailable'), true);
+    equal((await currentShift(options(directory, dependencies)))?.status, 'failed');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('model usage is recorded from provider responses, never estimated', async () => {
+  const base = functionModel({ id: 'crew-scout', respond: () => ({ content: 'ranked', usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15 } }) });
+  const recorded: LedgerEntry[] = [];
+  const wrapped = ledgerModelProvider(base, 'run', 'S1', async (_run, entry) => { recorded.push({ ...entry, timestamp: '2026-04-02T00:00:00.000Z' }); });
+  const request: ModelRequest = {
+    agent: { id: 'scout', name: 'Scout', instructions: 'Rank safe issues.', model: 'crew-scout' },
+    messages: [], tools: [], modalities: ['text'],
+  };
+  const response = await wrapped.generate(request);
+  equal(response.usage?.totalTokens, 15);
+  deepEqual(recorded, [{ timestamp: '2026-04-02T00:00:00.000Z', kind: 'tokens', outcome: 'reported', issueKey: 'S1', tokens: { inputTokens: 12, outputTokens: 3, totalTokens: 15 } }]);
+  ok(recorded[0]);
+});

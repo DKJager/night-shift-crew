@@ -1,64 +1,60 @@
 #!/usr/bin/env node
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { loadConfig, type Config } from './config.js';
+import { currentShift, resumeNightShift, runNightShift, type ShiftState } from './crew.js';
+import { writeMorningReports } from './report.js';
 
-// CLI entry point
-// Implements commands: start, resume, report, status
-
-import { loadConfig } from './config.js';
-
-async function startCommand(): Promise<void> {
-  // TODO: Implement start command
-  console.log('Starting night shift...');
-  throw new Error('Not implemented');
+export interface CliDependencies {
+  loadConfig: () => Config;
+  start: (config: Config) => Promise<void>;
+  resume: (config: Config) => Promise<void>;
+  currentShift: () => Promise<ShiftState | null>;
+  writeReports: (runId: string) => Promise<{ markdownPath: string; htmlPath: string }>;
 }
 
-async function resumeCommand(): Promise<void> {
-  // TODO: Implement resume command
-  console.log('Resuming night shift...');
-  throw new Error('Not implemented');
+function dependencies(overrides: Partial<CliDependencies>): CliDependencies {
+  return {
+    loadConfig,
+    start: runNightShift,
+    resume: resumeNightShift,
+    currentShift,
+    writeReports: writeMorningReports,
+    ...overrides,
+  };
 }
 
-async function reportCommand(): Promise<void> {
-  // TODO: Implement report command
-  console.log('Generating morning report...');
-  throw new Error('Not implemented');
-}
-
-async function statusCommand(): Promise<void> {
-  // TODO: Implement status command
-  console.log('Checking status...');
-  throw new Error('Not implemented');
+export async function runCli(args: readonly string[] = process.argv.slice(2), overrides: Partial<CliDependencies> = {}): Promise<string> {
+  const deps = dependencies(overrides);
+  const command = args[0] ?? 'start';
+  if (command === 'status') {
+    const state = await deps.currentShift();
+    return state === null ? 'No night shift has been recorded.' : JSON.stringify(state, null, 2);
+  }
+  if (command === 'report') {
+    const state = args[1] === undefined ? await deps.currentShift() : null;
+    const runId = args[1] ?? state?.runId;
+    if (runId === undefined) throw new Error('No run to report. Start a shift or pass a run ID.');
+    const result = await deps.writeReports(runId);
+    return `Morning report written:\n${result.markdownPath}\n${result.htmlPath}`;
+  }
+  if (command !== 'start' && command !== 'resume') throw new Error(`Unknown command: ${command}. Use start, resume, report, or status.`);
+  const config = deps.loadConfig();
+  if (command === 'start') await deps.start(config);
+  else await deps.resume(config);
+  const state = await deps.currentShift();
+  return `${command === 'start' ? 'Finished' : 'Resumed'} night shift${state === null ? '' : ` ${state.runId}`}.`;
 }
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  const command = args[0] || 'start';
-
   try {
-    const config = loadConfig();
-
-    switch (command) {
-      case 'start':
-        await startCommand();
-        break;
-      case 'resume':
-        await resumeCommand();
-        break;
-      case 'report':
-        await reportCommand();
-        break;
-      case 'status':
-        await statusCommand();
-        break;
-      default:
-        console.error(`Unknown command: ${command}`);
-        process.exit(1);
-    }
+    console.log(await runCli());
   } catch (error) {
     console.error('Error:', error instanceof Error ? error.message : String(error));
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch(console.error);
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  await main();
 }
