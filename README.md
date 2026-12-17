@@ -1,6 +1,6 @@
 # Night Shift Crew
 
-Omega agents that pay down SonarQube tech debt overnight. Tirion writes every fix. Nothing merges until the quality gate passes.
+Omega agents that pay down SonarQube tech debt overnight. Tirion writes every fix. Nothing merges to main until the quality gate passes and a reviewer approves.
 
 ## What It Does
 
@@ -11,13 +11,13 @@ The Night Shift Crew is a team of AI agents that automatically fixes SonarQube i
 3. **Reviewer** - Independently reviews each fix to ensure quality
 4. **Reporter** - Generates a morning report summarizing the night's work
 
-Every code change is produced by Tirion in its own git worktree. Nothing merges unless all four conditions are met:
+Every code change is produced by Tirion in its own git worktree. The crew creates a nightly branch (`night/<YYYY-MM-DD>`) at the start of each shift. Each fix becomes a pull request from `crew/<issue key>` into that nightly branch. These fixes are merged to the nightly branch only when all four conditions are met:
 1. The target repository's tests pass
 2. The diff is within allowed size limits
 3. The SonarQube quality gate for that pull request is OK
 4. An independent reviewer (using a different model maker than the fixer) approves the change
 
-Everything else is left as an open pull request or dropped, and is listed in the morning report.
+After every 3-5 accepted fixes, the crew opens or updates ONE pull request from the nightly branch to main, which requires human sign-off. Everything else that cannot be merged to the nightly branch is left as an open pull request or dropped, and is listed in the morning report under "Needs you".
 
 ## How the Tools Work Together
 
@@ -73,7 +73,14 @@ REPORTER_MODEL=openai/gpt-4o-mini
 FIXER_MODEL_MAKER=openai
 REVIEWER_MODEL_MAKER=anthropic
 
+# Tirion Vortex settings (passed through to Tirion when set)
+TIRION_VORTEX_TOKEN=your_vortex_token
+TIRION_VORTEX_CLOUD=your_vortex_cloud_url
+TIRION_VORTEX_ORGANIZATION=your_vortex_org
+TIRION_VORTEX_PROJECT=your_vortex_project
+
 # Optional preparation command (for example npm ci), with its own timeout
+PREPARE_COMMAND=npm ci
 PREPARE_TIMEOUT_MS=300000
 
 # Limits
@@ -86,6 +93,8 @@ MAX_LINES_PER_CHANGE=100
 ```bash
 npm install
 ```
+
+3. Ensure your target repository has a test command that can be run (configured via `PREPARE_COMMAND` if needed)
 
 ## Running
 
@@ -150,7 +159,7 @@ Each morning, the Reporter generates a factual summary including:
 - **Runtime**: Node.js ≥ 22.18
 - **Type Checking**: TypeScript with strict settings
 - **Testing**: Built-in Node.js test runner with coverage
-- **Configuration**: Zod for validation
+- **Configuration**: Hand-written validation (replaced Zod)
 - **Git Operations**: Native git command execution
 - **API Clients**: Custom clients for SonarQube and GitHub
 
@@ -159,7 +168,7 @@ Each morning, the Reporter generates a factual summary including:
 - **Primary Tool**: Tirion for all code changes
 - **Agent Framework**: Omega Core (@future-agi/omega-core)
 - **Coordination**: Claude for specification and coordination
-- **Validation**: Zod for configuration and input validation
+- **Validation**: Hand-written validation (replaced Zod)
 - **Testing**: Node.js built-in test framework
 - **Coverage**: c8 for code coverage reporting
 
