@@ -131,7 +131,19 @@ The command prints how many bad fixes were caught and good fixes rejected, with 
 
 ## Pull-The-Plug Test
 
-The system includes a robust SIGKILL resilience test that simulates abrupt termination during a job review. The test confirms that:
+Run the complete SIGKILL resilience suite against fake GitHub, SonarQube and Tirion servers and real git repositories:
+```bash
+npm run chaos
+```
+It creates `runs/` when necessary, so it works from a fresh clone. The command prints one line per kill point, the elapsed time, and the final kill-point count. A measured full run on the build machine took **169 seconds (about 3 minutes)** and exercised 33 kill points.
+
+For a quicker check, run:
+```bash
+npm run chaos -- --quick
+```
+Quick mode exercises **six kill points, one per kind**: the initial checkpoint, a superstep checkpoint, the finished checkpoint, and the intent, executed, and done records around an outside effect. Each case sends a real SIGKILL and verifies that no finished step or outside effect repeats.
+
+The test confirms that:
 
 1. Work resumes properly from the last checkpoint
 2. Finished steps are never repeated

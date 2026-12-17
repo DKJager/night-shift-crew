@@ -8,6 +8,25 @@ type Point = { id: string };
 type Effect = { step: string; outcome: string; detail?: string };
 type Exit = { code: number | null; signal: NodeJS.Signals | null };
 type Scenario = { point: string; directory: string; effects: Effect[]; result: { result: { status: string }; resumed: boolean } };
+export type ChaosOptions = { quick?: boolean };
+
+export function parseChaosArguments(args: string[]): ChaosOptions {
+  if (args.some((argument) => argument !== '--quick')) throw new Error('Usage: npm run chaos -- [--quick]');
+  return { quick: args.includes('--quick') };
+}
+
+export function selectKillPoints(points: string[], quick: boolean): string[] {
+  if (!quick) return points;
+  const categories = [
+    (point: string) => point === 'checkpoint:0:after_superstep:input',
+    (point: string) => /^checkpoint:[1-9]\d*:after_superstep:/.test(point),
+    (point: string) => point.startsWith('checkpoint:') && point.includes(':finished:'),
+    ...['intent', 'executed', 'done'].map((kind) => (point: string) => point.startsWith(`${kind}:`)),
+  ];
+  const selected = categories.map((matches) => points.find(matches));
+  if (selected.some((point) => point === undefined)) throw new Error(`Quick mode requires one kill point of each of its six kinds; observed: ${points.join(', ')}`);
+  return selected as string[];
+}
 
 function workerPath(): string {
   return fileURLToPath(new URL('../test/fixtures/chaos-worker.ts', import.meta.url));
@@ -68,7 +87,9 @@ async function scenario(point: string, directory: string): Promise<Scenario> {
   return { point, directory, effects, result };
 }
 
-export async function runChaos(): Promise<void> {
+export async function runChaos(options: ChaosOptions = {}): Promise<void> {
+  const startedAt = Date.now();
+  await mkdir(path.join(process.cwd(), 'runs'), { recursive: true });
   const root = await mkdtemp(path.join(process.cwd(), 'runs', 'chaos-'));
   let passed = false;
   try {
@@ -76,7 +97,10 @@ export async function runChaos(): Promise<void> {
     await mkdir(discovery, { recursive: true });
     await runWorker(discovery);
     const observed = new Set<string>();
-    let points = [...new Set((await readJsonlFile<Point>(path.join(discovery, 'kill-points.jsonl'))).map((point) => point.id))];
+    let points = selectKillPoints(
+      [...new Set((await readJsonlFile<Point>(path.join(discovery, 'kill-points.jsonl'))).map((point) => point.id))],
+      options.quick ?? false,
+    );
     if (points.length === 0) throw new Error('Discovery observed no kill points.');
     while (true) {
       const point = points.find((candidate) => !observed.has(candidate));
@@ -87,11 +111,12 @@ export async function runChaos(): Promise<void> {
       if (killed.signal !== 'SIGKILL') throw new Error(`${point}: worker exited before its kill point (${killed.code ?? killed.signal}); ${await readFailure(directory)}`);
       const recovered = await scenario(point, directory);
       const fresh = [...new Set((await readJsonlFile<Point>(path.join(recovered.directory, 'kill-points.jsonl'))).map((entry) => entry.id))];
-      points = [...new Set([...points, ...fresh])];
+      points = options.quick === true ? points : [...new Set([...points, ...fresh])];
       observed.add(point);
       console.log(`PASS ${point} — ${recovered.result.result.status}; no duplicate effects; job resumed`);
     }
-    console.log(`Pull-the-plug proof passed: ${points.length} kill points.`);
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    console.log(`Pull-the-plug proof passed: ${points.length} kill points in ${elapsed}s.`);
     passed = true;
   } catch (error) {
     console.error(`Chaos artifacts retained at ${root}`);
@@ -102,5 +127,5 @@ export async function runChaos(): Promise<void> {
 }
 
 if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await runChaos();
+  await runChaos(parseChaosArguments(process.argv.slice(2)));
 }
