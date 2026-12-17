@@ -12,7 +12,7 @@ const config: Config = {
   githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
-  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', tirionAccessToken: 'tirion-token',
+  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', prepareTimeoutMs: 5000,
   maxHours: 8, maxFilesPerChange: 2, maxLinesPerChange: 30,
 };
 const provider = (id: string) => functionModel({ id, respond: () => 'unused' });

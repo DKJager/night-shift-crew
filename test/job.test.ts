@@ -8,7 +8,7 @@ import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../src/config.js';
 import {
   branchForIssue, checkpointPath, createJobTools, defineJobWorkflow, readJobResult, readReviewDecision, readTirionResult,
-  runJob, settleJob, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
+  runJob, settleJob, durableOutsideEffect, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
 } from '../src/job.js';
 
 const config: Config = {
@@ -16,7 +16,7 @@ const config: Config = {
   githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
-  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', tirionAccessToken: 'tirion-token',
+  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', prepareTimeoutMs: 5000,
   maxHours: 8, maxFilesPerChange: 2, maxLinesPerChange: 30,
 };
 const input: JobInput = { runId: 'job-test', issueKey: 'S123', file: 'src/example.ts', instruction: 'Fix this issue.' };
@@ -36,7 +36,10 @@ function dependencies(worktreeDir: string, overrides: Partial<JobDependencies> =
     repositoryDir: '/repo', worktreeDir, projectKey: 'project', timeoutMs: 5000, gatePolls: 1,
     addWorktree: async () => { await mkdir(worktreeDir, { recursive: true }); },
     createWorktree: async () => { await mkdir(worktreeDir, { recursive: true }); },
+    worktreeExists: async () => true,
+    removeWorktree: async () => { await rm(worktreeDir, { recursive: true, force: true }); },
     runTirion: async () => ({ exitCode: 0, summary: 'Fixed.', sessionId: 'session-1' }),
+    runPrepareCommand: async () => true,
     runTests: async () => true,
     checkDiffLimits: async () => ({ withinLimits: true, files: 1, lines: 4 }),
     checkChangedFiles: async () => true,
@@ -101,7 +104,7 @@ test('the graph contains only the seven specified job steps and skips publish af
   equal(execution.result.status, 'dropped');
   equal(execution.result.reason, 'Target tests failed.');
   const effects = JSON.parse(`[${(await readFile(path.join(directory, 'effects.jsonl'), 'utf8')).trim().split('\n').join(',')}]`) as EffectRecord[];
-  deepEqual(effects.map((effect) => effect.step), ['pick', 'fix', 'check', 'settle']);
+  deepEqual(effects.filter((effect) => effect.step !== 'effect').map((effect) => effect.step), ['pick', 'fix', 'check', 'settle']);
 });
 
 test('publish is idempotent when the pull request already exists', async (context) => {
@@ -121,6 +124,69 @@ test('publish is idempotent when the pull request already exists', async (contex
   equal(execution.result.prNumber, '19');
   equal(execution.result.status, 'left_open');
   deepEqual([commits, pushes, opens], [0, 0, 0]);
+});
+
+test('an already merged pull request finishes without reopening, polling, or merging again', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-merged-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  let mutations = 0;
+  let gatePolls = 0;
+  let prLookups = 0;
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '{"approved":true,"reason":"Already merged."}'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      findPullRequest: async () => { prLookups += 1; return { number: 21, title: 'Merged', state: 'closed', merged_at: '2026-01-01T00:00:00Z', head: { ref: 'crew/S123' } }; },
+      openPullRequest: async () => { mutations += 1; return 'unexpected'; },
+      commit: async () => { mutations += 1; }, push: async () => { mutations += 1; },
+      mergePullRequest: async () => { mutations += 1; },
+      getQualityGateStatus: async () => { gatePolls += 1; return false; },
+    }),
+  });
+  equal(execution.result.status, 'merged');
+  equal(execution.result.prNumber, '21');
+  equal(mutations, 0);
+  equal(gatePolls, 0);
+  equal(prLookups >= 2, true, 'settlement must recheck the real PR state before merging');
+});
+
+test('worktrees are reused or recreated without a fatal leftover, and removed after settlement', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-cleanup-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const worktreeDir = path.join(directory, 'worktree');
+  let creates = 0;
+  let reattachments = 0;
+  let removals = 0;
+  let worktreeReady = true;
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(worktreeDir, {
+      worktreeExists: async () => worktreeReady,
+      addWorktree: async () => { throw new Error('leftover worktree must not be added again'); },
+      createWorktree: async () => { creates += 1; worktreeReady = true; },
+      removeWorktree: async () => { removals += 1; worktreeReady = false; await rm(worktreeDir, { recursive: true, force: true }); },
+      pruneWorktrees: async () => { worktreeReady = false; },
+      runTests: async () => false,
+    }),
+  });
+  equal(execution.result.status, 'dropped');
+  equal(creates, 0, 'an existing worktree is reused');
+  equal(removals, 1, 'cleanup runs even when the job is dropped');
+  const recovered = await runJob(config, { ...input, runId: 'second-run' }, {
+    checkpointDir: path.join(directory, 'recovered'), worktreeDir,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(worktreeDir, {
+      worktreeExists: async () => false,
+      addWorktree: async () => { reattachments += 1; await mkdir(worktreeDir, { recursive: true }); },
+      pruneWorktrees: async () => {},
+      createWorktree: async () => { creates += 1; worktreeReady = true; await mkdir(worktreeDir, { recursive: true }); },
+      runTests: async () => false,
+    }),
+  });
+  equal(recovered.result.status, 'dropped');
+  equal(creates, 0, 'reattaching an existing branch needs no new branch');
+  equal(reattachments, 1, 'a missing worktree is reattached rather than treated as fatal');
 });
 
 test('publish reuses an existing remote branch and only opens its missing pull request', async (context) => {
@@ -155,6 +221,27 @@ test('publish fails closed when remote-branch lookup cannot determine reuse', as
     }),
   }), /remote lookup unavailable/);
   equal(opened, 0);
+});
+
+test('effect intents reconcile with real state before repeating an outside effect', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-intent-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const effectsPath = path.join(directory, 'effects.jsonl');
+  let sideEffects = 0;
+  let reconciliations = 0;
+  const first = durableOutsideEffect(effectsPath, input);
+  await first('push', async () => { sideEffects += 1; });
+  const second = durableOutsideEffect(effectsPath, input);
+  await second('push', async () => { sideEffects += 1; }, async () => { reconciliations += 1; });
+  equal(sideEffects, 1, 'a completed effect must not be repeated');
+  equal(reconciliations, 1, 'a replayed effect must be compared with real state');
+  await second('pull_request', async () => { sideEffects += 1; }, async () => { reconciliations += 1; });
+  equal(sideEffects, 2, 'a new effect runs once after recording its intent');
+  await second('pull_request', async () => { sideEffects += 1; }, async () => { reconciliations += 1; });
+  equal(sideEffects, 2, 'the new effect must not execute again on replay');
+  const records = (await readFile(effectsPath, 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as EffectRecord);
+  deepEqual(records.filter((record) => record.detail === 'push').map((record) => record.outcome), ['intent', 'done']);
+  deepEqual(records.filter((record) => record.detail === 'pull_request').map((record) => record.outcome), ['intent', 'done']);
 });
 
 test('SIGKILL during review resumes from disk without repeating any finished effect', { timeout: 30000 }, async (context) => {
@@ -198,11 +285,14 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
   });
   deepEqual(result, { code: 0, signal: null }, `Resume failed: ${resumeError}`);
   const calls = (await readFile(path.join(directory, 'calls.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { name: string; args: unknown[] });
-  deepEqual(calls.map((call) => call.name), ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiffStats', 'getDiff', 'findPullRequest', 'branchExistsOnOrigin', 'commit', 'push', 'openPullRequest', 'getQualityGateStatus', 'mergePullRequest']);
+  deepEqual(calls.map((call) => call.name).filter((name) => !['getDiffStats', 'findPullRequest'].includes(name)), ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'branchExistsOnOrigin', 'commit', 'push', 'openPullRequest', 'getQualityGateStatus', 'mergePullRequest']);
+  for (const name of ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'commit', 'push', 'openPullRequest', 'mergePullRequest']) {
+    equal(calls.filter((call) => call.name === name).length, 1, `${name} must execute exactly once`);
+  }
   deepEqual(callArguments(calls.find((call) => call.name === 'addWorktree')!), { 0: 'crew/S123', 1: path.join(directory, 'worktree'), 2: 300000, 3: process.cwd() });
   deepEqual(callArguments(calls.find((call) => call.name === 'mergePullRequest')!), { 0: '17', 1: 300000 });
   const effects = (await readFile(path.join(directory, 'effects.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as EffectRecord);
-  deepEqual(effects.map((effect) => effect.step), ['pick', 'fix', 'check', 'publish', 'gate', 'review', 'settle']);
+  deepEqual(effects.filter((effect) => effect.step !== 'effect').map((effect) => effect.step), ['pick', 'fix', 'check', 'publish', 'gate', 'review', 'settle']);
   for (const step of ['pick', 'fix', 'check', 'publish', 'gate', 'settle']) {
     equal(effects.filter((effect) => effect.step === step).length, 1, `${step} must not run twice after SIGKILL`);
   }

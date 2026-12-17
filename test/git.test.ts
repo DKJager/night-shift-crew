@@ -13,7 +13,6 @@ process.env.GITHUB_OWNER = 'test-owner';
 process.env.GITHUB_REPO = 'test-repo';
 process.env.OMEGA_API_KEY = 'omega-key';
 process.env.OMEGA_MODEL_ENDPOINT = 'https://api.openai.com/v1';
-process.env.TIRION_ACCESS_TOKEN = 'tirion-token';
 process.env.MAX_HOURS = '8';
 process.env.MAX_FILES_PER_CHANGE = '10';
 process.env.MAX_LINES_PER_CHANGE = '100';
@@ -64,14 +63,14 @@ test('removeWorktree should execute git worktree remove command', async () => {
   
   deepEqual(executedCommand, {
     command: 'git',
-    args: ['worktree', 'remove', '/tmp/test-path'],
+    args: ['worktree', 'remove', '--force', '/tmp/test-path'],
     options: { timeout: 30000 }
   });
 });
 
 test('getDiffStats should parse git diff output', async () => {
-  const mockExecFile = async () => ({
-    stdout: ' 2 files changed, 10 insertions(+), 5 deletions(-)'
+  const mockExecFile = async (_command: string, args: string[]) => ({
+    stdout: args.includes('--numstat') ? '10\t5\tsrc/a.ts\n0\t0\tsrc/b.ts' : ''
   });
   
   setExecFileImplementation(mockExecFile as any);
@@ -80,14 +79,14 @@ test('getDiffStats should parse git diff output', async () => {
   deepEqual(stats, { files: 2, lines: 15 });
 });
 
-test('getDiff reads the actual working-tree patch in the target worktree', async () => {
+test('getDiff reads the actual staged patch in the target worktree', async () => {
   let executedCommand: { command: string; args: string[]; options: object } | undefined;
   setExecFileImplementation((async (command: string, args: string[], options: object) => {
     executedCommand = { command, args, options };
     return { stdout: 'diff --git a/src/a.ts b/src/a.ts\n+fixed', stderr: '' };
   }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
   equal(await getDiff(4000, '/worktree'), 'diff --git a/src/a.ts b/src/a.ts\n+fixed');
-  deepEqual(executedCommand, { command: 'git', args: ['diff', '--no-ext-diff', '--no-color'], options: { timeout: 4000, cwd: '/worktree' } });
+  deepEqual(executedCommand, { command: 'git', args: ['diff', '--cached', '--no-ext-diff', '--no-color'], options: { timeout: 4000, cwd: '/worktree' } });
 });
 
 test('branchExistsOnOrigin distinguishes a remote branch, absence, and lookup failure', async () => {
@@ -119,7 +118,7 @@ test('commit should execute git add and git commit commands', async () => {
   deepEqual(executedCommands, [
     {
       command: 'git',
-      args: ['add', '.'],
+      args: ['add', '-A'],
       options: { timeout: 30000 }
     },
     {

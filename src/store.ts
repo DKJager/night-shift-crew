@@ -16,10 +16,18 @@ export async function writeJsonFile(filePath: string, data: unknown): Promise<vo
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
   
-  // Write to a temporary file first, then rename for atomicity
+  // Both the file contents and the directory entry must be durable before returning.
   const tempPath = `${filePath}.tmp`;
-  await fs.writeFile(tempPath, JSON.stringify(data, null, 2), 'utf8');
+  const file = await fs.open(tempPath, 'w');
+  try {
+    await file.writeFile(JSON.stringify(data, null, 2), 'utf8');
+    await file.sync();
+  } finally {
+    await file.close();
+  }
   await fs.rename(tempPath, filePath);
+  const directory = await fs.open(dir, 'r');
+  try { await directory.sync(); } finally { await directory.close(); }
 }
 
 // Read data from a JSON file
@@ -34,7 +42,13 @@ export async function appendJsonlLine(filePath: string, data: unknown): Promise<
   await fs.mkdir(dir, { recursive: true });
   
   const line = JSON.stringify(data) + '\n';
-  await fs.appendFile(filePath, line, 'utf8');
+  const file = await fs.open(filePath, 'a');
+  try {
+    await file.writeFile(line, 'utf8');
+    await file.sync();
+  } finally {
+    await file.close();
+  }
 }
 
 // Read all lines from a JSONL file

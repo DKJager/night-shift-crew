@@ -14,15 +14,19 @@ const config: Config = {
   githubToken: 'test-github-token', githubOwner: 'owner', githubRepo: 'repository',
   omegaApiKey: 'test-model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
-  fixerModelMaker: 'Maker A', reviewerModelMaker: 'Maker B', tirionAccessToken: 'test-tirion-token',
+  fixerModelMaker: 'Maker A', reviewerModelMaker: 'Maker B', prepareTimeoutMs: 5000,
   maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 20,
 };
 const recordCall = async (name: string, args: unknown[]): Promise<void> => {
   await appendFile(path.join(directory, 'calls.jsonl'), JSON.stringify({ name, args }) + '\n', 'utf8');
 };
+let worktreeReady = false;
 const dependencies: Partial<JobDependencies> = {
-  addWorktree: async (...args) => { await recordCall('addWorktree', args); await mkdir(args[1], { recursive: true }); },
-  createWorktree: async (...args) => { await recordCall('createWorktree', args); await mkdir(args[1], { recursive: true }); },
+  addWorktree: async (...args) => { await recordCall('addWorktree', args); await mkdir(args[1], { recursive: true }); worktreeReady = true; },
+  createWorktree: async (...args) => { await recordCall('createWorktree', args); await mkdir(args[1], { recursive: true }); worktreeReady = true; },
+  worktreeExists: async () => worktreeReady,
+  removeWorktree: async () => { worktreeReady = false; },
+  pruneWorktrees: async () => {},
   runTirion: async (...args) => { await recordCall('runTirion', args); return { exitCode: 0, summary: 'Fix delegated to Tirion.', sessionId: 'session-1' }; },
   runTests: async (...args) => { await recordCall('runTests', args); return true; },
   checkDiffLimits: async (...args) => { await recordCall('checkDiffLimits', args); return { withinLimits: true, files: 1, lines: 4 }; },

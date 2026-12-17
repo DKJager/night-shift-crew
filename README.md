@@ -73,8 +73,8 @@ REPORTER_MODEL=openai/gpt-4o-mini
 FIXER_MODEL_MAKER=openai
 REVIEWER_MODEL_MAKER=anthropic
 
-# Tirion settings
-TIRION_ACCESS_TOKEN=your_tirion_token
+# Optional preparation command (for example npm ci), with its own timeout
+PREPARE_TIMEOUT_MS=300000
 
 # Limits
 MAX_HOURS=8

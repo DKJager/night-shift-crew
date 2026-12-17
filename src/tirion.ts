@@ -17,12 +17,14 @@ export function setSpawnImplementation(impl: typeof spawn): void {
 
 export async function runTirion(promptFile: string, timeoutMs: number, cwd?: string): Promise<TirionResult> {
   return new Promise((resolve, reject) => {
-    // Allow-listed environment variables
-    const env = {
+    // Tirion reads its own configuration from HOME; only explicitly supported variables pass through.
+    const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH || '',
       HOME: process.env.HOME || '',
-      TIRION_ACCESS_TOKEN: process.env.TIRION_ACCESS_TOKEN || ''
     };
+    for (const name of ['TIRION_VORTEX_TOKEN', 'TIRION_VORTEX_CLOUD', 'TIRION_VORTEX_ORGANIZATION', 'TIRION_VORTEX_PROJECT']) {
+      if (process.env[name] !== undefined) env[name] = process.env[name];
+    }
     
     const child = spawnImpl('tirion', [
       '--prompt', `@${promptFile}`,
@@ -52,30 +54,34 @@ export async function runTirion(promptFile: string, timeoutMs: number, cwd?: str
     
     child.on('close', (code) => {
       clearTimeout(timeout);
+      let sessionId = '';
+      const text: string[] = [];
+      let outcome = '';
       try {
-        // Parse the last JSONL line for result
-        const lines = stdoutData.trim().split('\n');
-        const lastLine = lines[lines.length - 1];
-        
-        if (lastLine) {
-          const result = JSON.parse(lastLine);
-          resolve({
-            sessionId: result.sessionId || '',
-            summary: result.summary || '',
-            exitCode: code ?? 1
-          });
-        } else {
-          resolve({
-            sessionId: '',
-            summary: `Command completed with exit code ${code}. Stderr: ${stderrData}`,
-            exitCode: code ?? 1
-          });
+        for (const line of stdoutData.split('\n')) {
+          if (line.trim() === '') continue;
+          const event: unknown = JSON.parse(line);
+          if (typeof event !== 'object' || event === null) continue;
+          const type = 'type' in event && typeof event.type === 'string' ? event.type : '';
+          const data = 'data' in event && typeof event.data === 'object' && event.data !== null ? event.data : {};
+          if (type === 'stream_header' && 'session_id' in data && typeof data.session_id === 'string') sessionId = data.session_id;
+          if (type === 'text_delta' && typeof data === 'string') text.push(data);
+          if (type === 'completed' && 'text' in data && typeof data.text === 'string' && text.length === 0) text.push(data.text);
+          if (type === 'run_outcome' && 'outcome' in data && typeof data.outcome === 'object' && data.outcome !== null && 'status' in data.outcome && typeof data.outcome.status === 'string') outcome = data.outcome.status;
         }
+        const failed = code !== 0 || outcome !== 'completed' || text.length === 0;
+        resolve({
+          sessionId,
+          summary: failed
+            ? `Tirion did not complete successfully (exit code ${code ?? 1}, outcome ${outcome || 'missing'}). ${text.join('')} Stderr: ${stderrData}`
+            : text.join(''),
+          exitCode: code ?? 1,
+        });
       } catch (parseError) {
         resolve({
-          sessionId: '',
-          summary: `Command completed with exit code ${code}. Output parsing failed: ${parseError instanceof Error ? parseError.message : String(parseError)}. Stderr: ${stderrData}`,
-          exitCode: code ?? 1
+          sessionId,
+          summary: `Tirion stream parsing failed: ${parseError instanceof Error ? parseError.message : String(parseError)}. Stderr: ${stderrData}`,
+          exitCode: code === 0 ? 1 : code ?? 1,
         });
       }
     });

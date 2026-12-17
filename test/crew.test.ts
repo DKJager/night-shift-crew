@@ -14,7 +14,7 @@ import type { SonarIssue } from '../src/sonar.js';
 const config: Config = {
   sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1', scoutModel: 'scout', fixerModel: 'fixer', reviewerModel: 'reviewer', reporterModel: 'reporter',
-  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', tirionAccessToken: 'tirion-token', maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 10,
+  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', prepareTimeoutMs: 5000, maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 10,
 };
 const input: JobInput = { runId: 'old-run', issueKey: 'S1', file: 'src/a.ts', instruction: 'Fix it.' };
 const result: JobExecution = { result: { status: 'left_open', issueKey: 'S1', branch: 'crew/S1', reason: 'Gate is not OK.', prNumber: '7' }, resumed: true };

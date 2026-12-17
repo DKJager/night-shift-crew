@@ -1,6 +1,7 @@
 // Git operations using execFile with argument arrays
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { resolve } from 'node:path';
 
 const execFileAsync = promisify(execFile);
 
@@ -9,6 +10,12 @@ let execFileImpl = execFileAsync;
 
 export function setExecFileImplementation(impl: typeof execFileAsync): void {
   execFileImpl = impl;
+}
+
+export async function withExecFileImplementation<T>(impl: typeof execFileAsync, run: () => Promise<T>): Promise<T> {
+  const previous = execFileImpl;
+  execFileImpl = impl;
+  try { return await run(); } finally { execFileImpl = previous; }
 }
 
 export async function addWorktree(branchName: string, path: string, timeoutMs: number = 30000, cwd?: string): Promise<void> {
@@ -27,29 +34,49 @@ export async function createWorktree(branchName: string, directory: string, time
   }
 }
 
-export async function removeWorktree(path: string, timeoutMs: number = 30000): Promise<void> {
+export async function removeWorktree(path: string, timeoutMs: number = 30000, cwd?: string): Promise<void> {
   try {
-    await execFileImpl('git', ['worktree', 'remove', path], { timeout: timeoutMs });
+    await execFileImpl('git', ['worktree', 'remove', '--force', path], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
   } catch (error) {
     throw new Error(`Failed to remove worktree: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
+export async function stageAll(timeoutMs: number = 10000, cwd?: string): Promise<void> {
+  try {
+    await execFileImpl('git', ['add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+  } catch (error) {
+    throw new Error(`Failed to stage changes: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+export async function worktreeExists(path: string, timeoutMs: number = 10000, cwd?: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileImpl('git', ['-C', path, 'rev-parse', '--show-toplevel'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    return resolve(stdout.trim()) === resolve(path);
+  } catch {
+    return false;
+  }
+}
+
+export async function pruneWorktrees(timeoutMs: number = 30000, cwd?: string): Promise<void> {
+  await execFileImpl('git', ['worktree', 'prune'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+}
+
+export function readNumstat(stdout: string): { files: number; lines: number } {
+  const rows = stdout.split('\n').filter((line) => line.trim() !== '');
+  const lines = rows.reduce((total, row) => {
+    const [added, removed] = row.split('\t');
+    return total + Number(added === '-' ? 0 : added) + Number(removed === '-' ? 0 : removed);
+  }, 0);
+  return { files: rows.length, lines };
+}
+
 export async function getDiffStats(timeoutMs: number = 10000, cwd?: string): Promise<{ files: number; lines: number }> {
   try {
-    const { stdout } = await execFileImpl('git', ['diff', '--stat'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
-    
-    // Parse the diff stat output
-    const filesMatch = stdout.match(/(\d+) files? changed/);
-    const insertionsMatch = stdout.match(/(\d+) insertion/);
-    const deletionsMatch = stdout.match(/(\d+) deletion/);
-    
-    const files = filesMatch ? parseInt(filesMatch[1], 10) : 0;
-    const insertions = insertionsMatch ? parseInt(insertionsMatch[1], 10) : 0;
-    const deletions = deletionsMatch ? parseInt(deletionsMatch[1], 10) : 0;
-    const lines = insertions + deletions;
-    
-    return { files, lines };
+    await stageAll(timeoutMs, cwd);
+    const { stdout } = await execFileImpl('git', ['diff', '--cached', '--numstat'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    return readNumstat(stdout);
   } catch (error) {
     throw new Error(`Failed to get diff stats: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -57,7 +84,7 @@ export async function getDiffStats(timeoutMs: number = 10000, cwd?: string): Pro
 
 export async function getDiff(timeoutMs: number = 10000, cwd?: string): Promise<string> {
   try {
-    const { stdout } = await execFileImpl('git', ['diff', '--no-ext-diff', '--no-color'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    const { stdout } = await execFileImpl('git', ['diff', '--cached', '--no-ext-diff', '--no-color'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     return stdout;
   } catch (error) {
     throw new Error(`Failed to read diff: ${error instanceof Error ? error.message : String(error)}`);
@@ -77,7 +104,7 @@ export async function branchExistsOnOrigin(branchName: string, timeoutMs: number
 
 export async function commit(message: string, timeoutMs: number = 30000, cwd?: string): Promise<void> {
   try {
-    await execFileImpl('git', ['add', '.'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    await execFileImpl('git', ['add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     await execFileImpl('git', ['commit', '-m', message], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
   } catch (error) {
     throw new Error(`Failed to commit: ${error instanceof Error ? error.message : String(error)}`);

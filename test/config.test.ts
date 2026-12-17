@@ -11,7 +11,12 @@ const mockEnv = {
   GITHUB_REPO: 'test-repo',
   OMEGA_API_KEY: 'omega-key',
   OMEGA_MODEL_ENDPOINT: 'https://api.openai.com/v1',
-  TIRION_ACCESS_TOKEN: 'tirion-token',
+  SCOUT_MODEL: 'scout-model',
+  FIXER_MODEL: 'fixer-model',
+  REVIEWER_MODEL: 'reviewer-model',
+  REPORTER_MODEL: 'reporter-model',
+  FIXER_MODEL_MAKER: 'openai',
+  REVIEWER_MODEL_MAKER: 'anthropic',
   MAX_HOURS: '8',
   MAX_FILES_PER_CHANGE: '10',
   MAX_LINES_PER_CHANGE: '100'
@@ -35,10 +40,11 @@ test('loadConfig should load and validate configuration', () => {
     equal(config.githubRepo, 'test-repo');
     equal(config.omegaApiKey, 'omega-key');
     equal(config.omegaModelEndpoint, 'https://api.openai.com/v1');
-    equal(config.scoutModel, 'openai/gpt-4o-mini');
-    equal(config.reviewerModel, 'anthropic/claude-sonnet-4-5');
+    equal(config.scoutModel, 'scout-model');
+    equal(config.reviewerModel, 'reviewer-model');
     equal(config.reviewerModelMaker, 'anthropic');
-    equal(config.tirionAccessToken, 'tirion-token');
+    equal(config.prepareTimeoutMs, 300000);
+    equal('tirionAccessToken' in config, false);
     equal(config.maxHours, 8);
     equal(config.maxFilesPerChange, 10);
     equal(config.maxLinesPerChange, 100);
@@ -46,6 +52,19 @@ test('loadConfig should load and validate configuration', () => {
     // Restore original env
     process.env = originalEnv;
   }
+});
+
+test('loadConfig requires every model name and independent makers', () => {
+  for (const name of ['SCOUT_MODEL', 'FIXER_MODEL', 'REVIEWER_MODEL', 'REPORTER_MODEL', 'FIXER_MODEL_MAKER', 'REVIEWER_MODEL_MAKER']) {
+    process.env = { ...originalEnv, ...mockEnv };
+    delete process.env[name];
+    throws(() => loadConfig(), new RegExp(name));
+  }
+  process.env = { ...originalEnv, ...mockEnv, FIXER_MODEL_MAKER: 'Anthropic' };
+  throws(() => loadConfig(), /must be different/);
+  process.env = { ...originalEnv, ...mockEnv, PREPARE_COMMAND: 'npm ci', PREPARE_TIMEOUT_MS: '1234' };
+  deepEqual([loadConfig().prepareCommand, loadConfig().prepareTimeoutMs], ['npm ci', 1234]);
+  process.env = originalEnv;
 });
 
 test('loadConfig should throw error for missing vars', () => {

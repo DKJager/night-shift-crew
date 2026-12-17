@@ -2,24 +2,21 @@
 // Runs target test command, enforces max files/lines, refuses changes to tests/lockfiles/CI/config
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { readdir, readFile } from 'fs/promises';
-import { join } from 'path';
+import { readNumstat } from './git.js';
 
 const execFileAsync = promisify(execFile);
 
 // For testing - allow injection of implementations
 let execFileImpl = execFileAsync;
-let readdirImpl = readdir;
-let readFileImpl = readFile;
 
-export function setImplementations(impls: {
-  execFile?: typeof execFileAsync;
-  readdir?: typeof readdir;
-  readFile?: typeof readFile;
-}): void {
+export function setImplementations(impls: { execFile?: typeof execFileAsync }): void {
   if (impls.execFile) execFileImpl = impls.execFile;
-  if (impls.readdir) readdirImpl = impls.readdir;
-  if (impls.readFile) readFileImpl = impls.readFile;
+}
+
+export async function withExecFileImplementation<T>(impl: typeof execFileAsync, run: () => Promise<T>): Promise<T> {
+  const previous = execFileImpl;
+  execFileImpl = impl;
+  try { return await run(); } finally { execFileImpl = previous; }
 }
 
 export async function runTests(timeoutMs: number = 300000, cwd?: string): Promise<boolean> {
@@ -33,6 +30,16 @@ export async function runTests(timeoutMs: number = 300000, cwd?: string): Promis
   }
 }
 
+export async function prepareWorktree(command: string, timeoutMs: number, cwd: string): Promise<boolean> {
+  try {
+    await execFileImpl('sh', ['-c', command], { timeout: timeoutMs, cwd });
+    return true;
+  } catch (error) {
+    console.error(`Preparation failed: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  }
+}
+
 export async function checkDiffLimits(
   maxFiles: number,
   maxLines: number,
@@ -40,23 +47,10 @@ export async function checkDiffLimits(
   cwd?: string
 ): Promise<{ withinLimits: boolean; files: number; lines: number }> {
   try {
-    const { stdout } = await execFileImpl('git', ['diff', '--stat'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
-    
-    // Parse the diff stat output
-    const filesMatch = stdout.match(/(\d+) files? changed/);
-    const insertionsMatch = stdout.match(/(\d+) insertion/);
-    const deletionsMatch = stdout.match(/(\d+) deletion/);
-    
-    const files = filesMatch ? parseInt(filesMatch[1], 10) : 0;
-    const insertions = insertionsMatch ? parseInt(insertionsMatch[1], 10) : 0;
-    const deletions = deletionsMatch ? parseInt(deletionsMatch[1], 10) : 0;
-    const lines = insertions + deletions;
-    
-    return {
-      withinLimits: files <= maxFiles && lines <= maxLines,
-      files,
-      lines
-    };
+    await execFileImpl('git', ['add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    const { stdout } = await execFileImpl('git', ['diff', '--cached', '--numstat'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    const stats = readNumstat(stdout);
+    return { ...stats, withinLimits: stats.files <= maxFiles && stats.lines <= maxLines };
   } catch (error) {
     throw new Error(`Failed to check diff limits: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -65,7 +59,8 @@ export async function checkDiffLimits(
 export async function checkChangedFiles(timeoutMs: number = 10000, cwd?: string): Promise<boolean> {
   try {
     // Get list of changed files
-    const { stdout } = await execFileImpl('git', ['diff', '--name-only'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    await execFileImpl('git', ['add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    const { stdout } = await execFileImpl('git', ['diff', '--cached', '--name-only'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     const files = stdout.split('\n').filter(Boolean);
     
     // Check for forbidden file types

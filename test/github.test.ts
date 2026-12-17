@@ -18,10 +18,15 @@ process.env.GITHUB_OWNER = 'test-owner';
 process.env.GITHUB_REPO = 'test-repo';
 process.env.OMEGA_API_KEY = 'omega-key';
 process.env.OMEGA_MODEL_ENDPOINT = 'https://api.openai.com/v1';
-process.env.TIRION_ACCESS_TOKEN = 'tirion-token';
 process.env.MAX_HOURS = '8';
 process.env.MAX_FILES_PER_CHANGE = '10';
 process.env.MAX_LINES_PER_CHANGE = '100';
+process.env.SCOUT_MODEL = 'scout-model';
+process.env.FIXER_MODEL = 'fixer-model';
+process.env.REVIEWER_MODEL = 'reviewer-model';
+process.env.REPORTER_MODEL = 'reporter-model';
+process.env.FIXER_MODEL_MAKER = 'Maker A';
+process.env.REVIEWER_MODEL_MAKER = 'Maker B';
 
 test('findPullRequest should return PR number when found', async () => {
   const mockPrs = [{
@@ -32,7 +37,7 @@ test('findPullRequest should return PR number when found', async () => {
   }];
   
   const mockFetch = async (url: string, options: any) => {
-    equal(url, 'https://api.github.com/repos/test-owner/test-repo/pulls?state=open&head=test-owner:test-branch');
+    equal(url, 'https://api.github.com/repos/test-owner/test-repo/pulls?state=all&head=test-owner:test-branch');
     equal(options.headers['Authorization'], 'Bearer github-token');
     equal(options.headers['Accept'], 'application/vnd.github.v3+json');
     
@@ -44,8 +49,21 @@ test('findPullRequest should return PR number when found', async () => {
   
   setFetchImplementation(mockFetch as any);
   
-  const prNumber = await findPullRequest('test-branch');
-  equal(prNumber, '123');
+  const pr = await findPullRequest('test-branch');
+  equal(pr?.number, 123);
+  equal(pr?.state, 'open');
+});
+
+test('findPullRequest returns an already merged pull request instead of reopening it', async () => {
+  let calledUrl = '';
+  setFetchImplementation((async (url: string) => {
+    calledUrl = url;
+    return { ok: true, json: async () => [{ number: 321, title: 'Merged', state: 'closed', merged_at: '2026-01-01T00:00:00Z', head: { ref: 'test-branch' } }] };
+  }) as Parameters<typeof setFetchImplementation>[0]);
+  const pr = await findPullRequest('test-branch');
+  equal(pr?.number, 321);
+  equal(pr?.merged_at, '2026-01-01T00:00:00Z');
+  equal(calledUrl.includes('state=all'), true);
 });
 
 test('findPullRequest should return null when not found', async () => {
@@ -121,7 +139,8 @@ test('mergePullRequest should merge an existing pull request', async () => {
     equal(body.merge_method, 'squash');
     
     return {
-      ok: true
+      ok: true,
+      json: async () => ({ merged: true })
     };
   };
   

@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import {
   AgentWorkflowRunner,
   FileOmegaDurableTaskJournalStore,
@@ -21,14 +21,14 @@ import {
   type ToolDefinition,
 } from '@future-agi/omega-core';
 import type { Config } from './config.js';
-import { appendJsonlLine, getRunDir, readJsonFile, writeJsonFile } from './store.js';
+import { appendJsonlLine, getRunDir, readJsonFile, readJsonlFile, writeJsonFile } from './store.js';
 import { logEvent } from './nightlog.js';
 import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.js';
 import { runTirion, type TirionResult } from './tirion.js';
-import { checkChangedFiles, checkDiffLimits, runTests } from './checks.js';
-import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getDiff, getDiffStats, push } from './git.js';
-import { findPullRequest, mergePullRequest, openPullRequest } from './github.js';
-import { getQualityGateStatus } from './sonar.js';
+import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
+import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists } from './git.js';
+import { findPullRequest, mergePullRequest, openPullRequest, type PullRequest, type PullRequestState } from './github.js';
+import { getQualityGateStatus, type QualityGateStatus } from './sonar.js';
 
 export type JobInput = NightJob & { runId: string };
 export type JobStatus = 'merged' | 'left_open' | 'dropped';
@@ -51,6 +51,7 @@ export type PublishResult = {
   branch: string;
   prNumber: string;
   createdPullRequest: boolean;
+  prState: PullRequestState;
 };
 export type JobCheckpoint = {
   version: 1;
@@ -72,24 +73,29 @@ export interface JobDependencies {
   readonly worktreeDir: string;
   readonly projectKey: string;
   readonly runTirion: (promptFile: string, timeoutMs: number, cwd: string) => Promise<TirionResult>;
+  readonly runPrepareCommand: (command: string, timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly runTests: (timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) => Promise<{ withinLimits: boolean; files: number; lines: number }>;
   readonly checkChangedFiles: (timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly addWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly createWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
+  readonly worktreeExists: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
+  readonly removeWorktree: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
+  readonly pruneWorktrees: (timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly getDiffStats: (timeoutMs: number, cwd: string) => Promise<{ files: number; lines: number }>;
   readonly getDiff: (timeoutMs: number, cwd: string) => Promise<string>;
   readonly branchExistsOnOrigin: (branch: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
   readonly commit: (message: string, timeoutMs: number, cwd: string) => Promise<void>;
   readonly push: (branch: string, timeoutMs: number, cwd: string) => Promise<void>;
-  readonly findPullRequest: (branch: string, timeoutMs: number) => Promise<string | null>;
+  readonly findPullRequest: (branch: string, timeoutMs: number) => Promise<PullRequest | string | null>;
   readonly openPullRequest: (branch: string, title: string, body: string, timeoutMs: number) => Promise<string>;
   readonly mergePullRequest: (prNumber: string, timeoutMs: number) => Promise<void>;
-  readonly getQualityGateStatus: (projectKey: string, prNumber: string) => Promise<boolean>;
+  readonly getQualityGateStatus: (projectKey: string, prNumber: string, timeoutMs: number) => Promise<QualityGateStatus | boolean>;
   readonly sleep: (milliseconds: number) => Promise<void>;
   readonly gatePolls: number;
   readonly gateIntervalMs: number;
   readonly timeoutMs: number;
+  readonly prepareTimeoutMs: number;
 }
 
 export type JobOptions = {
@@ -177,11 +183,15 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     worktreeDir: options.worktreeDir ?? path.join(directory, 'worktrees', input.issueKey),
     projectKey: options.projectKey ?? config.githubRepo,
     runTirion,
+    runPrepareCommand,
     runTests,
     checkDiffLimits,
     checkChangedFiles,
     addWorktree,
     createWorktree,
+    worktreeExists,
+    removeWorktree,
+    pruneWorktrees,
     getDiffStats,
     getDiff,
     branchExistsOnOrigin,
@@ -195,6 +205,7 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     gatePolls: 60,
     gateIntervalMs: 60_000,
     timeoutMs: 300_000,
+    prepareTimeoutMs: config.prepareTimeoutMs,
     ...options.dependencies,
   };
 }
@@ -218,6 +229,7 @@ function readPublish(value: unknown): PublishResult {
     branch: text(publish.branch),
     prNumber: text(publish.prNumber),
     createdPullRequest: publish.createdPullRequest === true,
+    prState: publish.prState === 'merged' || publish.prState === 'closed' ? publish.prState : 'open',
   };
 }
 
@@ -226,36 +238,80 @@ function validReview(value: unknown): boolean {
   return typeof candidate.approved === 'boolean' && text(candidate.reason).trim() !== '';
 }
 
+function pullRequestState(pr: PullRequest): PullRequestState {
+  if (pr.merged_at != null) return 'merged';
+  return pr.state === 'closed' ? 'closed' : 'open';
+}
+
+function asPullRequest(value: PullRequest | string | null): PullRequest | null {
+  if (value === null) return null;
+  if (typeof value === 'string') return { number: Number(value), title: '', state: 'open', merged_at: null, head: { ref: '' } };
+  return value;
+}
+
 async function prepareWorktree(deps: JobDependencies, input: JobInput): Promise<void> {
   const branch = branchForIssue(input.issueKey);
-  if (await exists(deps.worktreeDir)) return;
+  if (await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) return;
+  await removeLeftoverWorktree(deps, input);
   try {
     await deps.addWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);
   } catch (error) {
-    if (await exists(deps.worktreeDir)) return;
+    if (await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) return;
+    await removeLeftoverWorktree(deps, input);
     await deps.createWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);
     await logEvent(input.runId, input.issueKey, 'pick', `Created new branch after add failed: ${errorText(error)}`);
   }
 }
 
-async function publishChange(deps: JobDependencies, input: JobInput): Promise<PublishResult> {
+async function removeLeftoverWorktree(deps: JobDependencies, input: JobInput): Promise<void> {
+  if (!await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) {
+    await deps.pruneWorktrees(deps.timeoutMs, deps.repositoryDir);
+    await rm(deps.worktreeDir, { recursive: true, force: true });
+    return;
+  }
+  await deps.removeWorktree(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);
+  await logEvent(input.runId, input.issueKey, 'pick', 'Removed worktree after settlement.');
+}
+
+async function commitAndPush(deps: JobDependencies, input: JobInput, effect: OutsideEffect): Promise<void> {
   const branch = branchForIssue(input.issueKey);
-  const existing = await deps.findPullRequest(branch, deps.timeoutMs);
-  if (existing !== null) return { branch, prNumber: existing, createdPullRequest: false };
-  const branchExists = await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir);
-  if (!branchExists) await deps.commit(`Fix SonarQube issue ${input.issueKey}`, deps.timeoutMs, deps.worktreeDir);
-  if (!branchExists) await deps.push(branch, deps.timeoutMs, deps.worktreeDir);
-  const prNumber = await deps.openPullRequest(
-    branch,
-    `Fix SonarQube issue ${input.issueKey}`,
-    `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge.`,
-    deps.timeoutMs,
-  );
-  return { branch, prNumber, createdPullRequest: true };
+  if (await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir)) return;
+  const commitChange = () => deps.commit(`Fix SonarQube issue ${input.issueKey}`, deps.timeoutMs, deps.worktreeDir);
+  await effect('commit', commitChange, async () => {
+    if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files > 0) await commitChange();
+  });
+  const pushChange = () => deps.push(branch, deps.timeoutMs, deps.worktreeDir);
+  await effect('push', pushChange, async () => {
+    if (!await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir)) await pushChange();
+  });
+}
+
+async function publishChange(deps: JobDependencies, input: JobInput, effect: OutsideEffect): Promise<PublishResult> {
+  const branch = branchForIssue(input.issueKey);
+  const existing = asPullRequest(await deps.findPullRequest(branch, deps.timeoutMs));
+  if (existing !== null) return { branch, prNumber: String(existing.number), createdPullRequest: false, prState: pullRequestState(existing) };
+  await commitAndPush(deps, input, effect);
+  const prNumber = await effect('open_pull_request', async () => {
+    const alreadyOpen = asPullRequest(await deps.findPullRequest(branch, deps.timeoutMs));
+    return alreadyOpen === null ? await deps.openPullRequest(
+      branch,
+      `Fix SonarQube issue ${input.issueKey}`,
+      `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge.`,
+      deps.timeoutMs,
+    ) : String(alreadyOpen.number);
+  });
+  return { branch, prNumber, createdPullRequest: true, prState: 'open' };
+}
+
+async function mergeChange(deps: JobDependencies, input: JobInput, prNumber: string): Promise<void> {
+  const pr = asPullRequest(await deps.findPullRequest(branchForIssue(input.issueKey), deps.timeoutMs));
+  if (pr?.merged_at != null) return;
+  await deps.mergePullRequest(prNumber, deps.timeoutMs);
 }
 
 async function checkChange(config: Config, deps: JobDependencies): Promise<CheckResult> {
-  const testsPassed = await deps.runTests(deps.timeoutMs, deps.worktreeDir);
+  const prepared = config.prepareCommand === undefined || await deps.runPrepareCommand(config.prepareCommand, deps.prepareTimeoutMs, deps.worktreeDir);
+  const testsPassed = prepared && await deps.runTests(deps.timeoutMs, deps.worktreeDir);
   const diff = await deps.checkDiffLimits(config.maxFilesPerChange, config.maxLinesPerChange, deps.timeoutMs, deps.worktreeDir);
   let allowedFiles = false;
   let reason = '';
@@ -268,7 +324,8 @@ async function checkChange(config: Config, deps: JobDependencies): Promise<Check
   } catch (error) {
     reason = errorText(error);
   }
-  if (!testsPassed) reason = 'Target tests failed.';
+  if (!prepared) reason = 'Worktree preparation command failed.';
+  else if (!testsPassed) reason = 'Target tests failed.';
   else if (!diff.withinLimits) reason = `Diff exceeds limits: ${diff.files} files, ${diff.lines} changed lines.`;
   const diffText = await deps.getDiff(deps.timeoutMs, deps.worktreeDir);
   return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText };
@@ -276,8 +333,10 @@ async function checkChange(config: Config, deps: JobDependencies): Promise<Check
 
 async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<boolean> {
   const publish = readPublish(value);
+  if (publish.prState === 'merged') return true;
   for (let poll = 0; poll < deps.gatePolls; poll += 1) {
-    if (await deps.getQualityGateStatus(deps.projectKey, publish.prNumber)) return true;
+    const status = await deps.getQualityGateStatus(deps.projectKey, publish.prNumber, deps.timeoutMs);
+    if (status === 'OK' || status === true) return true;
     if (poll + 1 < deps.gatePolls) await deps.sleep(deps.gateIntervalMs);
   }
   await logEvent(input.runId, input.issueKey, 'gate', 'Quality gate did not pass before the polling deadline.');
@@ -310,9 +369,38 @@ export type EffectRecord = {
   step: string;
   outcome: string;
   detail?: string;
+  value?: unknown;
 };
 
 export type EffectRecorder = (step: string, outcome: string, detail?: string) => Promise<void>;
+export type OutsideEffect = <T>(name: string, execute: () => Promise<T>, reconcile?: () => Promise<T>) => Promise<T>;
+
+export function durableOutsideEffect(effectsPath: string, input: JobInput): OutsideEffect {
+  const loaded = readJsonlFile<EffectRecord>(effectsPath).then((records) => new Map(
+    records.filter((record) => record.step === 'effect').map((record) => [record.detail ?? '', record]),
+  ));
+  return async <T>(name: string, execute: () => Promise<T>, reconcile: () => Promise<T> = execute): Promise<T> => {
+    const records = await loaded;
+    const previous = records.get(name);
+    if (previous?.outcome === 'done' && reconcile === undefined) return previous.value as T;
+    if (previous === undefined) {
+      const intent: EffectRecord = {
+        timestamp: new Date().toISOString(), runId: input.runId, issueKey: input.issueKey,
+        step: 'effect', outcome: 'intent', detail: name,
+      };
+      await appendJsonlLine(effectsPath, intent);
+      records.set(name, intent);
+    }
+    const value = await (previous === undefined ? execute() : reconcile());
+    const done: EffectRecord = {
+      timestamp: new Date().toISOString(), runId: input.runId, issueKey: input.issueKey,
+      step: 'effect', outcome: 'done', detail: name, value,
+    };
+    if (previous?.outcome !== 'done') await appendJsonlLine(effectsPath, done);
+    records.set(name, done);
+    return value;
+  };
+}
 
 function effectRecorder(effectsPath: string, input: JobInput): EffectRecorder {
   const recorded = new Set<string>();
@@ -333,6 +421,7 @@ export type ToolContext = {
   input: JobInput;
   deps: JobDependencies;
   record: EffectRecorder;
+  effect?: OutsideEffect;
   effectsPath: string;
 };
 
@@ -356,6 +445,7 @@ function runTool(name: string, context: ToolContext, execute: () => Promise<Json
 
 export function createJobTools(context: ToolContext, providers?: readonly ModelProvider[]): JobTools {
   const { config, input, deps, record } = context;
+  const effect: OutsideEffect = context.effect ?? (async (_name, execute) => execute());
   const promptFile = path.join(path.dirname(context.effectsPath), `${input.issueKey}.tirion-prompt.txt`);
   const tirion = jobTool('run_tirion', 'Have Tirion make the requested fix in its isolated worktree. This is the only code-changing operation.', {
     instruction: 'string', file: 'string', branch: 'string',
@@ -366,9 +456,16 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     }
     const prompt = `Work only in the current worktree on branch ${branchForIssue(input.issueKey)}.\n${instruction}\n`;
     await writeFile(promptFile, prompt, 'utf8');
-    const result = await deps.runTirion(promptFile, deps.timeoutMs, deps.worktreeDir);
+    const execute = () => deps.runTirion(promptFile, deps.timeoutMs, deps.worktreeDir);
+    const result = await effect('tirion', execute, async () => {
+      if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files === 0) return execute();
+      return { exitCode: 0, summary: 'Recovered file changes from the interrupted Tirion run.', sessionId: '' };
+    });
     await record('fix', result.exitCode === 0 ? 'succeeded' : 'failed', result.summary);
     if (result.exitCode !== 0) throw new Error(`Tirion failed with exit code ${result.exitCode}.`);
+    if ((await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files === 0) {
+      throw new Error('Tirion produced no file changes.');
+    }
     return { ...result, branch: branchForIssue(input.issueKey), file: input.file };
   }, false);
   const agents = createCrewAgents(config, tirion, (role, id) => {
@@ -378,7 +475,8 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     return provider;
   });
   const pick = runTool('pick', context, async () => {
-    await prepareWorktree(deps, input);
+    const prepare = () => prepareWorktree(deps, input);
+    await effect('worktree', prepare, prepare);
     return { issueKey: input.issueKey, branch: branchForIssue(input.issueKey), file: input.file, instruction: input.instruction, outcome: 'succeeded' };
   });
   const check = jobTool('check', 'Run target tests and enforce diff and changed-file limits.', {
@@ -389,7 +487,7 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     await record('check', 'succeeded');
     return { ...result, outcome: 'succeeded' };
   });
-  const publish = runTool('publish', context, async () => ({ ...await publishChange(deps, input), outcome: 'succeeded' }), false);
+  const publish = runTool('publish', context, async () => ({ ...await publishChange(deps, input, effect), outcome: 'succeeded' }), false);
   const gate = jobTool('gate', 'Poll the SonarQube pull-request quality gate until it passes or the polling deadline expires.', {
     publish: { type: 'object' },
   }, async (value) => {
@@ -398,11 +496,13 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     return { passed, outcome: 'succeeded' };
   });
   const settle = jobTool('settle', 'Apply all four merge conditions and settle the pull request.', {
-    checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
+    checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, prState: { type: ['string', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
   }, async (value) => {
     const checks = readCheck(value.checks);
     const review = parseJsonText(value.review);
-    const result = settleJob({
+    const result = text(value.prState) === 'merged'
+      ? { status: 'merged' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), prNumber: text(value.prNumber), reason: 'Pull request was already merged.' }
+      : settleJob({
       issueKey: input.issueKey,
       branch: branchForIssue(input.issueKey),
       prNumber: text(value.prNumber),
@@ -412,7 +512,10 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
       reviewValid: checks.passed && validReview(review),
     });
     if (checks.passed) await record('review', validReview(review) ? (object(review).approved === true ? 'approved' : 'rejected') : 'failed');
-    if (result.status === 'merged') await deps.mergePullRequest(result.prNumber ?? '', deps.timeoutMs);
+    if (result.status === 'merged') {
+      await effect('merge', () => mergeChange(deps, input, result.prNumber ?? ''));
+    }
+    await effect('cleanup', () => removeLeftoverWorktree(deps, input));
     await record('settle', result.status, result.reason);
     await logEvent(input.runId, input.issueKey, 'settle', `${result.status}: ${result.reason}`);
     return { ...result, prNumber: result.prNumber ?? null };
@@ -445,7 +548,7 @@ export function defineJobWorkflow(jobTools: JobTools): AgentWorkflow {
         config: { timeout: 600_000 },
       }),
       toolStep('settle', byName('settle'), { arguments: {
-        prNumber: '{{nodes.publish.content.prNumber}}', checks: '{{nodes.check.content}}',
+        prNumber: '{{nodes.publish.content.prNumber}}', prState: '{{nodes.publish.content.prState}}', checks: '{{nodes.check.content}}',
         qualityGateOk: '{{nodes.gate.content.passed}}', review: '{{nodes.review.content}}',
       } }),
     ],
@@ -517,7 +620,10 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
     if (result !== undefined) return { result, resumed: true };
   }
   const deps = defaultDependencies(config, input, options);
-  const tools = createJobTools({ config, input, deps, record: effectRecorder(effectsPath, input), effectsPath }, options.providers);
+  const tools = createJobTools({
+    config, input, deps, record: effectRecorder(effectsPath, input),
+    effect: durableOutsideEffect(effectsPath, input), effectsPath,
+  }, options.providers);
   const workflow = defineJobWorkflow(tools);
   const providers = options.providers ?? tools.agents.providers;
   const journal = new FileOmegaDurableTaskJournalStore(path.join(directory, `${input.issueKey}.tool-journal.json`));

@@ -51,3 +51,32 @@ Do not add dependencies other than @future-agi/omega-core (dev: typescript, @typ
 ## References on the build machine
 /home/nightshift/work/ref/omega is the Omega source at the latest commit. Recipe 39 (crash-safe workflow), 46 (team), 52 (CLI worker) are the models to follow.
 Recipes import `@omega/core`; from npm the package is `@future-agi/omega-core`. Check every Omega function against that source before using it. Never invent an API.
+
+# Amendments, December 17 (these win over anything above)
+
+## Nightly branch and human sign-off
+- The crew never merges to main. At the start of a shift it creates `night/<YYYY-MM-DD>` from main (or reuses it after a restart).
+- Each fix is its own pull request from `crew/<issue key>` into that nightly branch. The crew merges it there only when tests, diff limits, the SonarQube gate and the reviewer all pass.
+- After every 3 to 5 accepted fixes, and at the end of the shift, the crew opens or updates ONE pull request from the nightly branch to main. A person signs that one off. The morning report puts it first under "Needs you".
+
+## Evidence bundle for every job: `runs/<runId>/evidence/<issue key>.json`
+Issue key, rule and message; Tirion session id; commit SHA; diff stats; test command and result; pull request number and URL; SonarQube gate status with the time it was read;
+reviewer model and decision with its reason; checkpoint times. A short readable summary of the same facts goes in the pull request body. Values that are missing are written as null, never guessed.
+
+## Quality budget
+Before starting each job, read the nightly pull request's gate conditions. If any condition is not OK, stop taking new jobs and say so in the log and the report.
+
+## Defects found in code review (fix each, and add a test that fails on the old code)
+1. `git diff` ignores new untracked files, so a new file escapes the size limit and the forbidden-file check. Stage first (`git add -A`) and use `git diff --cached --numstat` and `--name-only`. Add tests against a REAL temporary git repository: a new test file, a new CI file, a new 500-line file.
+2. Remove TIRION_ACCESS_TOKEN everywhere. It does not exist. Tirion reads its own settings from HOME. SonarQube checks inside Tirion use TIRION_VORTEX_TOKEN, TIRION_VORTEX_CLOUD, TIRION_VORTEX_ORGANIZATION and TIRION_VORTEX_PROJECT; pass those four through when set.
+3. The Tirion JSONL parser guessed field names. Parse the real stream: see test/fixtures/tirion-stream.jsonl, recorded from a real run, and test against it. A non-zero exit code or no file change is a failed fix.
+4. `findPullRequest` looks only at open pull requests. After a crash between a merge and its checkpoint it would open a duplicate. Look at all states, and treat an already merged one as done.
+5. Every SonarQube request needs a timeout, paging (page size 500, all pages up to the API limit), and one retry on 5xx or a network error. A gate that is missing or still NONE means "not ready yet", which is different from ERROR.
+6. Only @future-agi/omega-core may be a runtime dependency. Replace zod with small hand-written validation.
+7. Model names have no defaults. The config must fail if the fixer and reviewer makers are the same.
+8. Checkpoints and the ledger must survive a hard kill: fsync the file before the rename and fsync the directory after it; fsync each ledger append. Write an intent record before each outside effect and a done record after it; on restart compare intents with the real state of git and GitHub before doing anything.
+9. A fresh worktree has no node_modules. Add a PREPARE_COMMAND (for example `npm ci`) that runs in the worktree before tests, with its own timeout.
+10. Worktrees are removed after a job settles, and a leftover worktree from a crash is reused or cleaned, never fatal.
+
+## Pull-the-plug proof
+`npm run chaos` runs the job workflow against fake GitHub, SonarQube and Tirion servers and a real git repository, kills the process with SIGKILL at each step boundary and between each outside effect and its checkpoint, restarts it, and fails if any effect happened twice or any job was lost. Print one line per kill point.

@@ -1,12 +1,15 @@
 // GitHub operations through the REST API
 import { loadConfig } from './config.js';
 
-interface PullRequest {
+export interface PullRequest {
   number: number;
   title: string;
   state: string;
+  merged_at: string | null;
   head: { ref: string };
 }
+
+export type PullRequestState = 'open' | 'merged' | 'closed';
 
 // For testing - allow injection of fetch implementation
 let fetchImpl: typeof fetch = globalThis.fetch;
@@ -17,10 +20,10 @@ export function setFetchImplementation(fetch: typeof globalThis.fetch): void {
 
 const GITHUB_API_BASE = 'https://api.github.com';
 
-export async function findPullRequest(branchName: string, timeoutMs: number = 30000): Promise<string | null> {
+export async function findPullRequest(branchName: string, timeoutMs: number = 30000): Promise<PullRequest | null> {
   const { githubOwner, githubRepo, githubToken } = loadConfig();
   try {
-    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls?state=open&head=${githubOwner}:${branchName}`;
+    const url = `${GITHUB_API_BASE}/repos/${githubOwner}/${githubRepo}/pulls?state=all&head=${githubOwner}:${branchName}`;
     
     const response = await fetchImpl(url, {
       headers: {
@@ -36,7 +39,7 @@ export async function findPullRequest(branchName: string, timeoutMs: number = 30
     }
     
     const prs: PullRequest[] = await response.json();
-    return prs.length > 0 ? String(prs[0].number) : null;
+    return prs[0] ?? null;
   } catch (error) {
     if (error instanceof Error && error.name === 'TimeoutError') {
       throw new Error(`GitHub API timeout after ${timeoutMs}ms`);
@@ -105,13 +108,11 @@ export async function mergePullRequest(prNumber: string, timeoutMs: number = 600
       signal: AbortSignal.timeout(timeoutMs)
     });
     
-    if (!response.ok) {
-      throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
-    }
+    if (!response.ok) throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
+    const result: { merged?: boolean; message?: string } = await response.json();
+    if (result.merged !== true) throw new Error(`GitHub did not merge pull request: ${result.message ?? 'unknown response'}`);
   } catch (error) {
-    if (error instanceof Error && error.name === 'TimeoutError') {
-      throw new Error(`GitHub API timeout after ${timeoutMs}ms`);
-    }
+    if (error instanceof Error && error.name === 'TimeoutError') throw new Error(`GitHub API timeout after ${timeoutMs}ms`);
     throw new Error(`Failed to merge pull request: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
