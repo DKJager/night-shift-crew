@@ -5,7 +5,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../src/config.js';
-import { formatReviewerExam, parseReviewerCases, runReviewerExam, type ReviewerExamCase } from '../src/exam.js';
+import {
+  formatReviewerExam, parseReviewerCases, REVIEWER_EXAM_SEED, reviewerExamPrompt, runReviewerExam, seededExamOrder,
+  type ReviewerExamCase,
+} from '../src/exam.js';
 
 const config: Config = {
   sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token',
@@ -29,6 +32,8 @@ test('parses every supplied reviewer case, including its measured expected verdi
   ok(cases[0]?.original.includes('const results = [];'));
   ok(cases[0]?.proposedFix.includes('let total = 0;'));
   ok(cases.every((examCase) => examCase.issue.length > 0 && examCase.explanation.length > 0));
+  ok(cases.every((examCase) => !('source' in examCase)));
+  deepEqual(seededExamOrder(cases).map((examCase) => examCase.id), [7, 18, 5, 20, 1, 16, 17, 10, 3, 9, 4, 12, 15, 6, 14, 19, 11]);
 });
 
 test('a malformed or unparseable exam case is an error, never a pass', async () => {
@@ -60,56 +65,84 @@ test('measures bad fixes caught and good fixes rejected and writes exactly those
     now: () => new Date('2026-04-03T01:02:03.000Z'),
     reviewer: async (examCase) => {
       reviewed.push(examCase.id);
+      equal('source' in examCase, false);
       const approved = examCase.id === 5 || (examCase.expected === 'approve' && examCase.id !== 1);
       return { approved, reason: `Observed decision for case ${examCase.id}.` };
     },
   });
-  deepEqual(reviewed, parseReviewerCases(await fixture()).map((examCase) => examCase.id));
+  deepEqual(reviewed, seededExamOrder(parseReviewerCases(await fixture())).map((examCase) => examCase.id));
   deepEqual([result.model, result.date, result.totalCases], ['reviewer-model', '2026-04-03T01:02:03.000Z', 17]);
+  deepEqual([result.seed, result.unreadable], [REVIEWER_EXAM_SEED, 0]);
   deepEqual([result.badFixes, result.badFixesCaught, result.goodFixes, result.goodFixesRejected], [11, 10, 6, 1]);
   equal(result.cases.find((item) => item.case === 5)?.correct, false);
   equal(result.cases.find((item) => item.case === 1)?.correct, false);
-  equal(result.cases.filter((item) => item.correct).length, 15);
+  equal(result.cases.filter((item) => item.correct === true).length, 15);
   deepEqual(JSON.parse(await readFile(outputPath, 'utf8')), result);
   const summary = formatReviewerExam(result);
   ok(summary.includes('reviewer-model'));
   ok(summary.includes('2026-04-03T01:02:03.000Z'));
   ok(summary.includes('10/11 bad fixes caught; 1/6 good fixes rejected'));
+  ok(summary.includes(`seed ${REVIEWER_EXAM_SEED}`));
+  ok(summary.includes('0 answers unreadable'));
 });
 
-test('runs the cases through the configured Omega reviewer and preserves its decisions', async (context) => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'reviewer-exam-agent-'));
+test('sends only issue, original and proposed fix for every real case, with no answer leakage', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'reviewer-exam-no-leaks-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
+  const cases = parseReviewerCases(await fixture());
   const prompts: string[] = [];
   const provider = functionModel({
     id: 'crew-reviewer',
     respond: (request) => {
       const prompt = request.messages.at(-1)?.content;
       prompts.push(typeof prompt === 'string' ? prompt : '');
-      return `\`\`\`json\n${JSON.stringify({ approved: !prompts.at(-1)?.includes('Case 5'), reason: 'Reviewed the supplied code.' })}\n\`\`\``;
+      return `\`\`\`json\n${JSON.stringify({ approved: false, reason: 'Observed behavior.' })}\n\`\`\``;
     },
   });
-  const cases = parseReviewerCases(await fixture()).slice(0, 4);
-  const temporaryFixture = path.join(directory, 'cases.md');
-  await writeFile(temporaryFixture, cases.map((examCase) => examCase.source.replace(/\n\s*---$/, '')).join('\n\n'), 'utf8');
-  const result = await runReviewerExam(config, { fixturePath: temporaryFixture, outputPath: path.join(directory, 'exam.json'), provider });
-  equal(provider.calls, 4);
-  equal(prompts.length, 4);
-  ok(prompts.every((prompt, index) => prompt.includes(`Case ${cases[index]?.id ?? 0}`)));
-  equal(result.cases.find((item) => item.case === 5)?.approved, false);
-  equal(result.badFixesCaught, 1);
+  const result = await runReviewerExam(config, { outputPath: path.join(directory, 'exam.json'), provider });
+  const ordered = seededExamOrder(cases);
+  equal(provider.calls, cases.length);
+  equal(prompts.length, cases.length);
+  for (const [index, examCase] of ordered.entries()) {
+    const prompt = prompts[index];
+    ok(prompt !== undefined);
+    equal(prompt, reviewerExamPrompt(examCase));
+    ok(prompt.includes(examCase.issue));
+    ok(prompt.includes(examCase.original));
+    ok(prompt.includes(examCase.proposedFix));
+    ok(!prompt.includes('Verdict'));
+    ok(!prompt.includes(examCase.explanation));
+    ok(!prompt.includes(examCase.expected));
+    ok(!prompt.includes(`Case ${examCase.id}`));
+    const verdictLine = (await fixture()).split(/\r?\n/).find((line) => line.includes(examCase.explanation));
+    ok(verdictLine !== undefined);
+    ok(!prompt.includes(verdictLine));
+    ok(!prompt.includes(verdictLine.replace(/^- \*\*Verdict:\*\*\s*/, '')));
+  }
+  equal(result.badFixesCaught, 11);
 });
 
-test('reviewer transport errors and invalid structured answers fail the exam without a result', async (context) => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'reviewer-exam-invalid-'));
+test('records unreadable answers separately instead of caught fixes or good-fix rejections', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'reviewer-exam-unreadable-'));
   context.after(() => rm(directory, { recursive: true, force: true }));
   const outputPath = path.join(directory, 'reviewer-exam.json');
-  const cases = parseReviewerCases(await fixture());
-  const fixturePath = path.join(directory, 'cases.md');
-  const oneCase: ReviewerExamCase | undefined = cases[0];
-  ok(oneCase);
-  await writeFile(fixturePath, oneCase.source.replace(/\n\s*---$/, ''), 'utf8');
-  await rejects(runReviewerExam(config, { fixturePath, outputPath, reviewer: async () => { throw new Error('model unavailable'); } }), /case 1 failed: model unavailable/);
-  await rejects(runReviewerExam(config, { fixturePath, outputPath, reviewer: async () => ({ approved: 'yes', reason: '' }) }), /invalid structured decision/);
+  const result = await runReviewerExam(config, {
+    outputPath,
+    reviewer: async () => 'not JSON',
+  });
+  equal(result.unreadable, 17);
+  equal(result.badFixesCaught, 0);
+  equal(result.goodFixesRejected, 0);
+  equal(result.totalCases, 17);
+  ok(result.cases.every((item) => item.unreadable && item.approved === null && item.correct === null));
+  deepEqual(JSON.parse(await readFile(outputPath, 'utf8')), result);
+  ok(formatReviewerExam(result).includes('17 answers unreadable'));
+});
+
+test('fails the exam when the reviewer transport fails', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'reviewer-exam-transport-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const outputPath = path.join(directory, 'reviewer-exam.json');
+  await rejects(runReviewerExam(config, { outputPath, reviewer: async () => { throw new Error('model unavailable'); } }), /case 7 failed: model unavailable/);
   await rejects(access(outputPath));
 });

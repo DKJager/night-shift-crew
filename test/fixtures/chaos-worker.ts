@@ -130,6 +130,16 @@ async function modelServer(): Promise<{ server: Server; url: string }> {
       }],
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
     };
+    if (object(body).stream !== true) {
+      const completion = {
+        ...chunk,
+        object: 'chat.completion',
+        choices: [{ index: 0, message, finish_reason: toolCalls === undefined ? 'stop' : 'tool_calls' }],
+      };
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(completion));
+      return;
+    }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
   });

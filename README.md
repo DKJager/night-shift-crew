@@ -127,7 +127,11 @@ Run the good and subtly wrong fixes in `test/fixtures/reviewer-cases.md` through
 npm run exam
 ```
 
-The command prints how many bad fixes were caught and good fixes rejected, with the reviewer model id and measurement date. It writes the measured result and per-case decisions to `docs/reviewer-exam.json`. An unparseable case or invalid reviewer response fails the exam. This command calls a model, so it is not part of `npm test`.
+The command prints how many bad fixes were caught and good fixes rejected, with the reviewer model id and measurement date. It writes the measured result and per-case decisions to `docs/reviewer-exam.json`.
+
+Only the issue, original code and proposed fix are sent to the reviewer; verdicts and explanations stay local. Cases use a deterministic shuffle with seed **20261217** (a 32-bit LCG followed by Fisher–Yates), recorded as `seed` in the result. Malformed or invalid reviewer answers are counted separately as `unreadable`, never as caught fixes or good-fix rejections. An unparseable case or reviewer transport failure fails the exam.
+
+The exam needs only `OMEGA_API_KEY`, `OMEGA_MODEL_ENDPOINT`, `REVIEWER_MODEL`, `FIXER_MODEL_MAKER` and `REVIEWER_MODEL_MAKER`; SonarQube and GitHub credentials are not required. This command calls a model, so it is not part of `npm test`.
 
 ## Pull-The-Plug Test
 

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { equal, deepEqual, throws, ok } from 'node:assert';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, type ReviewerExamConfig } from '../src/config.js';
 
 // Mock environment variables for testing
 const mockEnv = {
@@ -67,6 +67,36 @@ test('loadConfig requires every model name and independent makers', () => {
   process.env = { ...originalEnv, ...mockEnv, PREPARE_COMMAND: 'npm ci', PREPARE_TIMEOUT_MS: '1234' };
   deepEqual([loadConfig().prepareCommand, loadConfig().prepareTimeoutMs], ['npm ci', 1234]);
   process.env = originalEnv;
+});
+
+test('the reviewer exam loads only its model configuration without Sonar or GitHub credentials', () => {
+  const expected: ReviewerExamConfig = {
+    omegaApiKey: 'model-key',
+    omegaModelEndpoint: 'https://models.example.test/v1',
+    reviewerModel: 'reviewer-model',
+    fixerModelMaker: 'OpenAI',
+    reviewerModelMaker: 'Anthropic',
+  };
+  const original = process.env;
+  process.env = {
+    OMEGA_API_KEY: expected.omegaApiKey,
+    OMEGA_MODEL_ENDPOINT: expected.omegaModelEndpoint,
+    REVIEWER_MODEL: expected.reviewerModel,
+    FIXER_MODEL_MAKER: expected.fixerModelMaker,
+    REVIEWER_MODEL_MAKER: expected.reviewerModelMaker,
+  };
+  try {
+    deepEqual(loadConfig('reviewer-exam'), expected);
+    delete process.env.REVIEWER_MODEL;
+    throws(() => loadConfig('reviewer-exam'), (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes('REVIEWER_MODEL is required') && !message.includes('SONAR_TOKEN') && !message.includes('GITHUB_TOKEN');
+    });
+    process.env = { ...process.env, REVIEWER_MODEL: 'reviewer-model', REVIEWER_MODEL_MAKER: 'openai' };
+    throws(() => loadConfig('reviewer-exam'), /must be different/);
+  } finally {
+    process.env = original;
+  }
 });
 
 test('BASE_BRANCH is required and preserved without a main fallback', () => {

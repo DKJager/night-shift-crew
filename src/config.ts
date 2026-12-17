@@ -21,6 +21,17 @@ export interface Config {
   maxLinesPerChange: number;
 }
 
+export type ReviewerExamConfig = Pick<
+  Config,
+  'omegaApiKey' | 'omegaModelEndpoint' | 'reviewerModel' | 'fixerModelMaker' | 'reviewerModelMaker'
+>;
+
+function validateModelMakers(errors: string[], config: Pick<Config, 'fixerModelMaker' | 'reviewerModelMaker'>): void {
+  if (config.fixerModelMaker.toLowerCase() === config.reviewerModelMaker.toLowerCase()) {
+    errors.push('FIXER_MODEL_MAKER and REVIEWER_MODEL_MAKER must be different');
+  }
+}
+
 function requiredString(errors: string[], name: string): string {
   const value = process.env[name]?.trim() ?? '';
   if (value === '') errors.push(`${name} is required`);
@@ -54,8 +65,22 @@ function positiveInteger(errors: string[], name: string, fallback: number): numb
   return parsed;
 }
 
-export function loadConfig(): Config {
+export function loadConfig(mode?: 'shift'): Config;
+export function loadConfig(mode: 'reviewer-exam'): ReviewerExamConfig;
+export function loadConfig(mode: 'shift' | 'reviewer-exam' = 'shift'): Config | ReviewerExamConfig {
   const errors: string[] = [];
+  if (mode === 'reviewer-exam') {
+    const config: ReviewerExamConfig = {
+      omegaApiKey: requiredString(errors, 'OMEGA_API_KEY'),
+      omegaModelEndpoint: requiredUrl(errors, 'OMEGA_MODEL_ENDPOINT'),
+      reviewerModel: requiredString(errors, 'REVIEWER_MODEL'),
+      fixerModelMaker: requiredString(errors, 'FIXER_MODEL_MAKER'),
+      reviewerModelMaker: requiredString(errors, 'REVIEWER_MODEL_MAKER'),
+    };
+    validateModelMakers(errors, config);
+    if (errors.length > 0) throw new Error(`Invalid configuration: ${errors.join(', ')}`);
+    return config;
+  }
   const config: Config = {
     sonarHost: requiredUrl(errors, 'SONAR_HOST'),
     sonarToken: requiredString(errors, 'SONAR_TOKEN'),
@@ -79,9 +104,7 @@ export function loadConfig(): Config {
   };
   const prepareCommand = process.env.PREPARE_COMMAND?.trim();
   if (prepareCommand) config.prepareCommand = prepareCommand;
-  if (config.fixerModelMaker.toLowerCase() === config.reviewerModelMaker.toLowerCase()) {
-    errors.push('FIXER_MODEL_MAKER and REVIEWER_MODEL_MAKER must be different');
-  }
+  validateModelMakers(errors, config);
   if (errors.length > 0) throw new Error(`Invalid configuration: ${errors.join(', ')}`);
   return config;
 }

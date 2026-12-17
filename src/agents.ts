@@ -84,7 +84,9 @@ export function createFixerAgent(config: Config, tirionTool: TirionTool, provide
   });
 }
 
-export function createReviewerAgent(config: Config, provider?: ModelProvider): OmegaAgent {
+export function createReviewerAgent(
+  config: Pick<Config, 'fixerModelMaker' | 'reviewerModelMaker'>, provider?: ModelProvider,
+): OmegaAgent {
   if (config.fixerModelMaker.toLowerCase() === config.reviewerModelMaker.toLowerCase()) {
     throw new Error('Fixer and reviewer must use models from different makers.');
   }
