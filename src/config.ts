@@ -14,6 +14,12 @@ const ConfigSchema = z.object({
   // Omega settings
   omegaApiKey: z.string().min(1),
   omegaModelEndpoint: z.string().url(),
+  scoutModel: z.string().min(1),
+  fixerModel: z.string().min(1),
+  reviewerModel: z.string().min(1),
+  reporterModel: z.string().min(1),
+  fixerModelMaker: z.string().min(1),
+  reviewerModelMaker: z.string().min(1),
 
   // Tirion settings
   tirionAccessToken: z.string().min(1),
@@ -42,6 +48,12 @@ export function loadConfig(): Config {
     // Omega settings
     omegaApiKey: process.env.OMEGA_API_KEY,
     omegaModelEndpoint: process.env.OMEGA_MODEL_ENDPOINT,
+    scoutModel: process.env.SCOUT_MODEL || 'openai/gpt-4o-mini',
+    fixerModel: process.env.FIXER_MODEL || 'openai/gpt-4o-mini',
+    reviewerModel: process.env.REVIEWER_MODEL || 'anthropic/claude-sonnet-4-5',
+    reporterModel: process.env.REPORTER_MODEL || 'openai/gpt-4o-mini',
+    fixerModelMaker: process.env.FIXER_MODEL_MAKER || 'openai',
+    reviewerModelMaker: process.env.REVIEWER_MODEL_MAKER || 'anthropic',
 
     // Tirion settings
     tirionAccessToken: process.env.TIRION_ACCESS_TOKEN,

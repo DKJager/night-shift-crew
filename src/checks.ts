@@ -22,10 +22,10 @@ export function setImplementations(impls: {
   if (impls.readFile) readFileImpl = impls.readFile;
 }
 
-export async function runTests(timeoutMs: number = 300000): Promise<boolean> {
+export async function runTests(timeoutMs: number = 300000, cwd?: string): Promise<boolean> {
   try {
     // Try npm test first
-    await execFileImpl('npm', ['test'], { timeout: timeoutMs });
+    await execFileImpl('npm', ['test'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     return true;
   } catch (error) {
     console.error(`Test execution failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -36,10 +36,11 @@ export async function runTests(timeoutMs: number = 300000): Promise<boolean> {
 export async function checkDiffLimits(
   maxFiles: number,
   maxLines: number,
-  timeoutMs: number = 10000
+  timeoutMs: number = 10000,
+  cwd?: string
 ): Promise<{ withinLimits: boolean; files: number; lines: number }> {
   try {
-    const { stdout } = await execFileImpl('git', ['diff', '--stat'], { timeout: timeoutMs });
+    const { stdout } = await execFileImpl('git', ['diff', '--stat'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     
     // Parse the diff stat output
     const filesMatch = stdout.match(/(\d+) files? changed/);
@@ -61,10 +62,10 @@ export async function checkDiffLimits(
   }
 }
 
-export async function checkChangedFiles(timeoutMs: number = 10000): Promise<boolean> {
+export async function checkChangedFiles(timeoutMs: number = 10000, cwd?: string): Promise<boolean> {
   try {
     // Get list of changed files
-    const { stdout } = await execFileImpl('git', ['diff', '--name-only'], { timeout: timeoutMs });
+    const { stdout } = await execFileImpl('git', ['diff', '--name-only'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     const files = stdout.split('\n').filter(Boolean);
     
     // Check for forbidden file types

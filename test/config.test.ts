@@ -35,6 +35,9 @@ test('loadConfig should load and validate configuration', () => {
     equal(config.githubRepo, 'test-repo');
     equal(config.omegaApiKey, 'omega-key');
     equal(config.omegaModelEndpoint, 'https://api.openai.com/v1');
+    equal(config.scoutModel, 'openai/gpt-4o-mini');
+    equal(config.reviewerModel, 'anthropic/claude-sonnet-4-5');
+    equal(config.reviewerModelMaker, 'anthropic');
     equal(config.tirionAccessToken, 'tirion-token');
     equal(config.maxHours, 8);
     equal(config.maxFilesPerChange, 10);

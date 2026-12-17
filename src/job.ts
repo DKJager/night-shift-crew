@@ -1,22 +1,546 @@
-// Job workflow implementation
-// Implements the workflow: pick -> fix (Tirion) -> check (tests + diff limits) -> 
-// publish (push branch, open PR) -> gate (wait for SonarQube) -> review -> settle (merge, leave open, or drop)
+import path from 'node:path';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import {
+  AgentWorkflowRunner,
+  FileOmegaDurableTaskJournalStore,
+  OmegaRuntime,
+  ProviderRegistry,
+  ToolRegistry,
+  agentStep,
+  defineWorkflow,
+  inputStep,
+  workflowEdge,
+  tool,
+  toolStep,
+  type AgentWorkflow,
+  type AgentWorkflowCheckpoint,
+  type AgentWorkflowRunOutput,
+  type AgentWorkflowStreamEvent,
+  type JsonObject,
+  type ModelProvider,
+  type ToolDefinition,
+} from '@future-agi/omega-core';
+import type { Config } from './config.js';
+import { appendJsonlLine, getRunDir, readJsonFile, writeJsonFile } from './store.js';
+import { logEvent } from './nightlog.js';
+import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.js';
+import { runTirion, type TirionResult } from './tirion.js';
+import { checkChangedFiles, checkDiffLimits, runTests } from './checks.js';
+import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getDiff, getDiffStats, push } from './git.js';
+import { findPullRequest, mergePullRequest, openPullRequest } from './github.js';
+import { getQualityGateStatus } from './sonar.js';
 
-import { Config } from './config.js';
-
-export interface JobCheckpoint {
+export type JobInput = NightJob & { runId: string };
+export type JobStatus = 'merged' | 'left_open' | 'dropped';
+export type JobResult = {
+  status: JobStatus;
+  issueKey: string;
+  branch: string;
+  reason: string;
+  prNumber?: string;
+};
+export type CheckResult = {
+  passed: boolean;
+  testsPassed: boolean;
+  files: number;
+  lines: number;
+  reason: string;
+  diff: string;
+};
+export type PublishResult = {
+  branch: string;
+  prNumber: string;
+  createdPullRequest: boolean;
+};
+export type JobCheckpoint = {
+  version: 1;
   jobId: string;
-  step: string;
+  input: JobInput;
+  workflowRunId?: string;
+  checkpoint: AgentWorkflowCheckpoint;
   timestamp: string;
-  data: Record<string, unknown>;
+  result?: JobResult;
+};
+export type JobExecution = {
+  result: JobResult;
+  resumed: boolean;
+  run?: AgentWorkflowRunOutput;
+};
+
+export interface JobDependencies {
+  readonly repositoryDir: string;
+  readonly worktreeDir: string;
+  readonly projectKey: string;
+  readonly runTirion: (promptFile: string, timeoutMs: number, cwd: string) => Promise<TirionResult>;
+  readonly runTests: (timeoutMs: number, cwd: string) => Promise<boolean>;
+  readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) => Promise<{ withinLimits: boolean; files: number; lines: number }>;
+  readonly checkChangedFiles: (timeoutMs: number, cwd: string) => Promise<boolean>;
+  readonly addWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
+  readonly createWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
+  readonly getDiffStats: (timeoutMs: number, cwd: string) => Promise<{ files: number; lines: number }>;
+  readonly getDiff: (timeoutMs: number, cwd: string) => Promise<string>;
+  readonly branchExistsOnOrigin: (branch: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
+  readonly commit: (message: string, timeoutMs: number, cwd: string) => Promise<void>;
+  readonly push: (branch: string, timeoutMs: number, cwd: string) => Promise<void>;
+  readonly findPullRequest: (branch: string, timeoutMs: number) => Promise<string | null>;
+  readonly openPullRequest: (branch: string, title: string, body: string, timeoutMs: number) => Promise<string>;
+  readonly mergePullRequest: (prNumber: string, timeoutMs: number) => Promise<void>;
+  readonly getQualityGateStatus: (projectKey: string, prNumber: string) => Promise<boolean>;
+  readonly sleep: (milliseconds: number) => Promise<void>;
+  readonly gatePolls: number;
+  readonly gateIntervalMs: number;
+  readonly timeoutMs: number;
 }
 
-export async function saveCheckpoint(checkpoint: JobCheckpoint): Promise<void> {
-  // TODO: Implement checkpoint saving
-  throw new Error('Not implemented');
+export type JobOptions = {
+  repositoryDir?: string;
+  worktreeDir?: string;
+  projectKey?: string;
+  checkpointDir?: string;
+  effectsPath?: string;
+  providers?: readonly ModelProvider[];
+  dependencies?: Partial<JobDependencies>;
+};
+
+export type JobTools = {
+  tools: ToolDefinition[];
+  tirion: ToolDefinition;
+  agents: ReturnType<typeof createCrewAgents>;
+};
+
+function object(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
 }
 
-export async function resumeJob(jobId: string, config: Config): Promise<void> {
-  // TODO: Implement job resumption from checkpoint
-  throw new Error('Not implemented');
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function exists(directory: string): Promise<boolean> {
+  try {
+    await access(directory);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function branchForIssue(issueKey: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(issueKey)) {
+    throw new Error('Issue key is not safe for a branch name.');
+  }
+  return `crew/${issueKey}`;
+}
+
+export function checkpointPath(jobId: string, directory?: string): string {
+  return path.join(directory ?? getRunDir('current'), `${jobId}.checkpoint.json`);
+}
+
+export function readReviewDecision(value: unknown): ReviewDecision {
+  const candidate = object(value);
+  const nested = object(candidate.content);
+  const decision = typeof candidate.approved === 'boolean' ? candidate : nested;
+  if (typeof decision.approved !== 'boolean' || typeof decision.reason !== 'string' || decision.reason.trim() === '') {
+    return { approved: false, reason: 'Reviewer returned an invalid structured decision.' };
+  }
+  return { approved: decision.approved, reason: decision.reason };
+}
+
+export type SettlementFacts = {
+  issueKey: string;
+  branch: string;
+  prNumber: string;
+  checks: CheckResult;
+  qualityGateOk: boolean;
+  review: ReviewDecision;
+  reviewValid: boolean;
+};
+
+export function settleJob(facts: SettlementFacts): JobResult {
+  const base = { issueKey: facts.issueKey, branch: facts.branch, prNumber: facts.prNumber };
+  if (!facts.checks.passed) return { ...base, status: 'dropped', reason: facts.checks.reason };
+  if (!facts.qualityGateOk) return { ...base, status: 'left_open', reason: 'SonarQube quality gate is not OK.' };
+  if (!facts.reviewValid) return { ...base, status: 'left_open', reason: 'Reviewer returned an invalid structured decision.' };
+  if (!facts.review.approved) return { ...base, status: 'left_open', reason: `Reviewer rejected: ${facts.review.reason}` };
+  return { ...base, status: 'merged', reason: 'All four merge conditions passed.' };
+}
+
+function defaultDependencies(config: Config, input: JobInput, options: JobOptions): JobDependencies {
+  const directory = options.checkpointDir ?? getRunDir(input.runId);
+  return {
+    repositoryDir: options.repositoryDir ?? process.cwd(),
+    worktreeDir: options.worktreeDir ?? path.join(directory, 'worktrees', input.issueKey),
+    projectKey: options.projectKey ?? config.githubRepo,
+    runTirion,
+    runTests,
+    checkDiffLimits,
+    checkChangedFiles,
+    addWorktree,
+    createWorktree,
+    getDiffStats,
+    getDiff,
+    branchExistsOnOrigin,
+    commit,
+    push,
+    findPullRequest,
+    openPullRequest,
+    mergePullRequest,
+    getQualityGateStatus,
+    sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+    gatePolls: 60,
+    gateIntervalMs: 60_000,
+    timeoutMs: 300_000,
+    ...options.dependencies,
+  };
+}
+
+function readCheck(value: unknown): CheckResult {
+  const check = object(value);
+  return {
+    passed: check.passed === true,
+    testsPassed: check.testsPassed === true,
+    files: typeof check.files === 'number' ? check.files : 0,
+    lines: typeof check.lines === 'number' ? check.lines : 0,
+    reason: text(check.reason) || 'Local checks failed.',
+    diff: text(check.diff),
+  };
+}
+
+function readPublish(value: unknown): PublishResult {
+  const publish = object(value);
+  if (text(publish.prNumber) === '') throw new Error('Publish returned no pull request number.');
+  return {
+    branch: text(publish.branch),
+    prNumber: text(publish.prNumber),
+    createdPullRequest: publish.createdPullRequest === true,
+  };
+}
+
+function validReview(value: unknown): boolean {
+  const candidate = object(value);
+  return typeof candidate.approved === 'boolean' && text(candidate.reason).trim() !== '';
+}
+
+async function prepareWorktree(deps: JobDependencies, input: JobInput): Promise<void> {
+  const branch = branchForIssue(input.issueKey);
+  if (await exists(deps.worktreeDir)) return;
+  try {
+    await deps.addWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);
+  } catch (error) {
+    if (await exists(deps.worktreeDir)) return;
+    await deps.createWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);
+    await logEvent(input.runId, input.issueKey, 'pick', `Created new branch after add failed: ${errorText(error)}`);
+  }
+}
+
+async function publishChange(deps: JobDependencies, input: JobInput): Promise<PublishResult> {
+  const branch = branchForIssue(input.issueKey);
+  const existing = await deps.findPullRequest(branch, deps.timeoutMs);
+  if (existing !== null) return { branch, prNumber: existing, createdPullRequest: false };
+  const branchExists = await deps.branchExistsOnOrigin(branch, deps.timeoutMs, deps.repositoryDir);
+  if (!branchExists) await deps.commit(`Fix SonarQube issue ${input.issueKey}`, deps.timeoutMs, deps.worktreeDir);
+  if (!branchExists) await deps.push(branch, deps.timeoutMs, deps.worktreeDir);
+  const prNumber = await deps.openPullRequest(
+    branch,
+    `Fix SonarQube issue ${input.issueKey}`,
+    `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge.`,
+    deps.timeoutMs,
+  );
+  return { branch, prNumber, createdPullRequest: true };
+}
+
+async function checkChange(config: Config, deps: JobDependencies): Promise<CheckResult> {
+  const testsPassed = await deps.runTests(deps.timeoutMs, deps.worktreeDir);
+  const diff = await deps.checkDiffLimits(config.maxFilesPerChange, config.maxLinesPerChange, deps.timeoutMs, deps.worktreeDir);
+  let allowedFiles = false;
+  let reason = '';
+  try {
+    allowedFiles = await deps.checkChangedFiles(deps.timeoutMs, deps.worktreeDir);
+    if (allowedFiles && (await deps.getDiffStats(deps.timeoutMs, deps.worktreeDir)).files === 0) {
+      allowedFiles = false;
+      reason = 'Tirion produced no changes.';
+    }
+  } catch (error) {
+    reason = errorText(error);
+  }
+  if (!testsPassed) reason = 'Target tests failed.';
+  else if (!diff.withinLimits) reason = `Diff exceeds limits: ${diff.files} files, ${diff.lines} changed lines.`;
+  const diffText = await deps.getDiff(deps.timeoutMs, deps.worktreeDir);
+  return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText };
+}
+
+async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<boolean> {
+  const publish = readPublish(value);
+  for (let poll = 0; poll < deps.gatePolls; poll += 1) {
+    if (await deps.getQualityGateStatus(deps.projectKey, publish.prNumber)) return true;
+    if (poll + 1 < deps.gatePolls) await deps.sleep(deps.gateIntervalMs);
+  }
+  await logEvent(input.runId, input.issueKey, 'gate', 'Quality gate did not pass before the polling deadline.');
+  return false;
+}
+
+function parseJsonText(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try { return JSON.parse(value) as unknown; } catch { return null; }
+}
+
+export function readTirionResult(value: unknown): TirionResult | null {
+  const output = object(value);
+  for (const candidate of output.toolResults === undefined ? [] : Array.isArray(output.toolResults) ? output.toolResults : []) {
+    const result = object(candidate);
+    if (result.name === 'run_tirion' && result.ok === true) {
+      const content = object(parseJsonText(result.content));
+      if (typeof content.exitCode === 'number' && typeof content.summary === 'string' && typeof content.sessionId === 'string') {
+        return { exitCode: content.exitCode, summary: content.summary, sessionId: content.sessionId };
+      }
+    }
+  }
+  return null;
+}
+
+export type EffectRecord = {
+  timestamp: string;
+  runId: string;
+  issueKey: string;
+  step: string;
+  outcome: string;
+  detail?: string;
+};
+
+export type EffectRecorder = (step: string, outcome: string, detail?: string) => Promise<void>;
+
+function effectRecorder(effectsPath: string, input: JobInput): EffectRecorder {
+  const recorded = new Set<string>();
+  return async (step, outcome, detail) => {
+    const key = `${step}:${outcome}:${detail ?? ''}`;
+    if (recorded.has(key)) return;
+    recorded.add(key);
+    const effect: EffectRecord = {
+      timestamp: new Date().toISOString(), runId: input.runId, issueKey: input.issueKey, step, outcome,
+      ...(detail === undefined ? {} : { detail }),
+    };
+    await appendJsonlLine(effectsPath, effect);
+  };
+}
+
+export type ToolContext = {
+  config: Config;
+  input: JobInput;
+  deps: JobDependencies;
+  record: EffectRecorder;
+  effectsPath: string;
+};
+
+function jobTool(name: string, description: string, inputSchema: JsonObject, execute: (value: JsonObject) => Promise<JsonObject>, idempotent = true): ToolDefinition {
+  return tool({
+    name,
+    description,
+    inputSchema,
+    annotations: { idempotent },
+    execute: async (value: JsonObject) => execute(value),
+  });
+}
+
+function runTool(name: string, context: ToolContext, execute: () => Promise<JsonObject>, idempotent = true): ToolDefinition {
+  return jobTool(name, `Run the Night Shift Crew ${name} step.`, { type: 'object', properties: {}, additionalProperties: false }, async () => {
+    const result = await execute();
+    await context.record(name, text(result.outcome) || 'succeeded');
+    return result;
+  }, idempotent);
+}
+
+export function createJobTools(context: ToolContext, providers?: readonly ModelProvider[]): JobTools {
+  const { config, input, deps, record } = context;
+  const promptFile = path.join(path.dirname(context.effectsPath), `${input.issueKey}.tirion-prompt.txt`);
+  const tirion = jobTool('run_tirion', 'Have Tirion make the requested fix in its isolated worktree. This is the only code-changing operation.', {
+    instruction: 'string', file: 'string', branch: 'string',
+  }, async (value) => {
+    const instruction = text(value.instruction);
+    if (instruction.trim() === '' || text(value.file) !== input.file || text(value.branch) !== branchForIssue(input.issueKey)) {
+      throw new Error('Tirion task must retain the selected issue file and branch.');
+    }
+    const prompt = `Work only in the current worktree on branch ${branchForIssue(input.issueKey)}.\n${instruction}\n`;
+    await writeFile(promptFile, prompt, 'utf8');
+    const result = await deps.runTirion(promptFile, deps.timeoutMs, deps.worktreeDir);
+    await record('fix', result.exitCode === 0 ? 'succeeded' : 'failed', result.summary);
+    if (result.exitCode !== 0) throw new Error(`Tirion failed with exit code ${result.exitCode}.`);
+    return { ...result, branch: branchForIssue(input.issueKey), file: input.file };
+  }, false);
+  const agents = createCrewAgents(config, tirion, (role, id) => {
+    if (providers === undefined) return undefined;
+    const provider = providers.find((candidate) => candidate.id === id);
+    if (provider === undefined) throw new Error(`No model provider supplied for ${role}.`);
+    return provider;
+  });
+  const pick = runTool('pick', context, async () => {
+    await prepareWorktree(deps, input);
+    return { issueKey: input.issueKey, branch: branchForIssue(input.issueKey), file: input.file, instruction: input.instruction, outcome: 'succeeded' };
+  });
+  const check = jobTool('check', 'Run target tests and enforce diff and changed-file limits.', {
+    fix: { type: 'object' },
+  }, async (value) => {
+    if (readTirionResult(value.fix) === null) throw new Error('Fix did not produce a successful Tirion tool result.');
+    const result = await checkChange(config, deps);
+    await record('check', 'succeeded');
+    return { ...result, outcome: 'succeeded' };
+  });
+  const publish = runTool('publish', context, async () => ({ ...await publishChange(deps, input), outcome: 'succeeded' }), false);
+  const gate = jobTool('gate', 'Poll the SonarQube pull-request quality gate until it passes or the polling deadline expires.', {
+    publish: { type: 'object' },
+  }, async (value) => {
+    const passed = await waitForGate(deps, input, value.publish);
+    await record('gate', 'succeeded', passed ? 'OK' : 'not OK');
+    return { passed, outcome: 'succeeded' };
+  });
+  const settle = jobTool('settle', 'Apply all four merge conditions and settle the pull request.', {
+    checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
+  }, async (value) => {
+    const checks = readCheck(value.checks);
+    const review = parseJsonText(value.review);
+    const result = settleJob({
+      issueKey: input.issueKey,
+      branch: branchForIssue(input.issueKey),
+      prNumber: text(value.prNumber),
+      checks,
+      qualityGateOk: value.qualityGateOk === true,
+      review: readReviewDecision(review),
+      reviewValid: checks.passed && validReview(review),
+    });
+    if (checks.passed) await record('review', validReview(review) ? (object(review).approved === true ? 'approved' : 'rejected') : 'failed');
+    if (result.status === 'merged') await deps.mergePullRequest(result.prNumber ?? '', deps.timeoutMs);
+    await record('settle', result.status, result.reason);
+    await logEvent(input.runId, input.issueKey, 'settle', `${result.status}: ${result.reason}`);
+    return { ...result, prNumber: result.prNumber ?? null };
+  }, false);
+  return { tools: [tirion, pick, check, publish, gate, settle], tirion, agents };
+}
+
+export function defineJobWorkflow(jobTools: JobTools): AgentWorkflow {
+  const byName = (name: string): ToolDefinition => {
+    const definition = jobTools.tools.find((candidate) => candidate.name === name);
+    if (definition === undefined) throw new Error(`Missing job tool ${name}.`);
+    return definition;
+  };
+  return defineWorkflow({
+    id: 'night-shift-job',
+    name: 'One SonarQube issue',
+    outputNodeId: 'settle',
+    steps: [
+      inputStep(),
+      toolStep('pick', byName('pick'), { arguments: {} }),
+      agentStep('fix', jobTools.agents.fixer, {
+        input: 'Issue {{input.issueKey}} in {{input.file}} on {{nodes.pick.content.branch}}.\n{{input.instruction}}',
+        config: { timeout: 600_000 },
+      }),
+      toolStep('check', byName('check'), { arguments: { fix: '{{nodes.fix}}' } }),
+      toolStep('publish', byName('publish'), { arguments: {} }),
+      toolStep('gate', byName('gate'), { arguments: { publish: '{{nodes.publish.content}}' }, config: { timeout: 7_200_000 } }),
+      agentStep('review', jobTools.agents.reviewer, {
+        input: 'Issue: {{input}}\nTest result: {{nodes.check.content.reason}}\nActual diff:\n{{nodes.check.content.diff}}\nBranch and PR: {{nodes.publish.content}}\nSonarQube passed: {{nodes.gate.content.passed}}',
+        config: { timeout: 600_000 },
+      }),
+      toolStep('settle', byName('settle'), { arguments: {
+        prNumber: '{{nodes.publish.content.prNumber}}', checks: '{{nodes.check.content}}',
+        qualityGateOk: '{{nodes.gate.content.passed}}', review: '{{nodes.review.content}}',
+      } }),
+    ],
+    edges: [
+      workflowEdge('input', 'pick'), workflowEdge('pick', 'fix'), workflowEdge('fix', 'check'),
+      workflowEdge('check', 'publish', { condition: { path: 'output.content.passed', equals: true } }),
+      workflowEdge('check', 'settle', { condition: { path: 'output.content.passed', equals: false } }),
+      workflowEdge('publish', 'gate'), workflowEdge('gate', 'review'), workflowEdge('review', 'settle'),
+    ],
+  }).workflow;
+}
+
+export function readJobResult(value: unknown): JobResult {
+  const candidate = object(value);
+  if (candidate.name === 'settle' && candidate.ok === true) return readJobResult(candidate.content);
+  if (candidate.status !== 'merged' && candidate.status !== 'left_open' && candidate.status !== 'dropped') {
+    throw new Error('Job workflow returned no settlement result.');
+  }
+  const prNumber = text(candidate.prNumber);
+  return {
+    status: candidate.status, issueKey: text(candidate.issueKey), branch: text(candidate.branch), reason: text(candidate.reason),
+    ...(prNumber === '' ? {} : { prNumber }),
+  };
+}
+
+export async function saveCheckpoint(directory: string, jobId: string, input: JobInput, event: AgentWorkflowStreamEvent, result?: JobResult): Promise<void> {
+  if (event.kind !== 'workflow.checkpointed' || event.checkpoint === undefined) return;
+  const saved: JobCheckpoint = {
+    version: 1, jobId, input, workflowRunId: event.workflowRunId, checkpoint: event.checkpoint,
+    timestamp: new Date().toISOString(), ...(result === undefined ? {} : { result }),
+  };
+  await writeJsonFile(checkpointPath(jobId, directory), saved);
+}
+
+function finalResult(saved: JobCheckpoint): JobResult | undefined {
+  if (saved.result !== undefined) return saved.result;
+  if (saved.checkpoint.phase !== 'finished') return undefined;
+  const settlement = object(object(saved.checkpoint.state.nodes).settle);
+  return settlement.status === undefined ? undefined : readJobResult(settlement);
+}
+
+function runnerFor(
+  jobTools: JobTools,
+  providers: readonly ModelProvider[],
+  journal: FileOmegaDurableTaskJournalStore,
+  journalRunId: string,
+  onEvent: (event: AgentWorkflowStreamEvent) => Promise<void>,
+): AgentWorkflowRunner {
+  const registry = new ToolRegistry({ validateInput: true });
+  for (const definition of jobTools.tools) registry.register(definition);
+  const providerRegistry = new ProviderRegistry();
+  for (const provider of providers) providerRegistry.register(provider);
+  const runtime = new OmegaRuntime({ tools: registry, providers: providerRegistry, journal: { store: journal, runId: journalRunId } });
+  return new AgentWorkflowRunner({ runtime, agents: jobTools.agents.all.map((agent) => agent.spec), onEvent });
+}
+
+export async function runJob(config: Config, input: JobInput, options: JobOptions = {}): Promise<JobExecution> {
+  const branch = branchForIssue(input.issueKey);
+  const directory = options.checkpointDir ?? getRunDir(input.runId);
+  const effectsPath = options.effectsPath ?? path.join(directory, 'effects.jsonl');
+  await mkdir(directory, { recursive: true });
+  let saved: JobCheckpoint | undefined;
+  try { saved = await readJsonFile<JobCheckpoint>(checkpointPath(input.issueKey, directory)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Cannot resume job checkpoint: ${errorText(error)}`);
+  }
+  if (saved !== undefined) {
+    if (JSON.stringify(saved.input) !== JSON.stringify(input)) throw new Error('Checkpoint input does not match this job.');
+    const result = finalResult(saved);
+    if (result !== undefined) return { result, resumed: true };
+  }
+  const deps = defaultDependencies(config, input, options);
+  const tools = createJobTools({ config, input, deps, record: effectRecorder(effectsPath, input), effectsPath }, options.providers);
+  const workflow = defineJobWorkflow(tools);
+  const providers = options.providers ?? tools.agents.providers;
+  const journal = new FileOmegaDurableTaskJournalStore(path.join(directory, `${input.issueKey}.tool-journal.json`));
+  let workflowRunId = saved?.workflowRunId;
+  const runner = runnerFor(tools, providers, journal, `night-shift-job:${input.runId}:${input.issueKey}`, async (event) => {
+    workflowRunId ??= event.workflowRunId;
+    await saveCheckpoint(directory, input.issueKey, input, event);
+    if (event.kind === 'workflow.step.started' || event.kind === 'workflow.step.finished') {
+      await logEvent(input.runId, input.issueKey, event.nodeId ?? 'workflow', event.kind);
+    }
+  });
+  const run = saved === undefined
+    ? await runner.run(workflow, { input: { ...input, branch } })
+    : await runner.resume(workflow, { input: saved.checkpoint.state.input }, { checkpoint: saved.checkpoint, ...(saved.workflowRunId === undefined ? {} : { runId: saved.workflowRunId }) });
+  if (run.status !== 'succeeded') {
+    const failed = run.steps.filter((step) => step.status === 'failed').map((step) => `${step.nodeId}: ${step.error ?? ''}`).join('; ');
+    throw new Error(`Job workflow did not finish: ${run.status} ${run.statusReason ?? ''} ${failed}`);
+  }
+  const result = readJobResult(run.output);
+  const checkpoint = run.checkpoints.at(-1);
+  if (checkpoint === undefined || workflowRunId === undefined) throw new Error('Job finished without a durable checkpoint.');
+  await writeJsonFile(checkpointPath(input.issueKey, directory), {
+    version: 1, jobId: input.issueKey, input, workflowRunId, checkpoint, timestamp: new Date().toISOString(), result,
+  } satisfies JobCheckpoint);
+  return { result, resumed: saved !== undefined, run };
 }

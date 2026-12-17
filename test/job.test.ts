@@ -1,0 +1,214 @@
+import { deepEqual, equal, ok, rejects, strictEqual } from 'node:assert';
+import { spawn } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { functionModel } from '@future-agi/omega-core/testing';
+import type { Config } from '../src/config.js';
+import {
+  branchForIssue, checkpointPath, createJobTools, defineJobWorkflow, readJobResult, readReviewDecision, readTirionResult,
+  runJob, settleJob, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
+} from '../src/job.js';
+
+const config: Config = {
+  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token',
+  githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
+  omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1',
+  scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
+  fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', tirionAccessToken: 'tirion-token',
+  maxHours: 8, maxFilesPerChange: 2, maxLinesPerChange: 30,
+};
+const input: JobInput = { runId: 'job-test', issueKey: 'S123', file: 'src/example.ts', instruction: 'Fix this issue.' };
+const facts: SettlementFacts = {
+  issueKey: 'S123', branch: 'crew/S123', prNumber: '17',
+  checks: { passed: true, testsPassed: true, files: 1, lines: 4, reason: 'Local checks passed.', diff: 'diff --git a/src/example.ts b/src/example.ts' },
+  qualityGateOk: true, review: { approved: true, reason: 'Correct fix.' }, reviewValid: true,
+};
+const provider = (id: string, answer: string | object = 'unused') => functionModel({ id, respond: () => answer });
+const providers = [provider('crew-scout'), provider('crew-fixer'), provider('crew-reviewer'), provider('crew-reporter')];
+const fixerProvider = () => functionModel({ id: 'crew-fixer', respond: (_request, { call }) => call === 1
+  ? { content: 'Delegating.', toolCalls: [{ id: 'fix', name: 'run_tirion', arguments: { instruction: input.instruction, file: input.file, branch: 'crew/S123' } }] }
+  : 'Tirion made the requested change.' });
+
+function dependencies(worktreeDir: string, overrides: Partial<JobDependencies> = {}): Partial<JobDependencies> {
+  return {
+    repositoryDir: '/repo', worktreeDir, projectKey: 'project', timeoutMs: 5000, gatePolls: 1,
+    addWorktree: async () => { await mkdir(worktreeDir, { recursive: true }); },
+    createWorktree: async () => { await mkdir(worktreeDir, { recursive: true }); },
+    runTirion: async () => ({ exitCode: 0, summary: 'Fixed.', sessionId: 'session-1' }),
+    runTests: async () => true,
+    checkDiffLimits: async () => ({ withinLimits: true, files: 1, lines: 4 }),
+    checkChangedFiles: async () => true,
+    getDiffStats: async () => ({ files: 1, lines: 4 }),
+    getDiff: async () => 'diff --git a/src/example.ts b/src/example.ts\n+const fixed = true;',
+    branchExistsOnOrigin: async () => false,
+    commit: async () => {}, push: async () => {},
+    findPullRequest: async () => null, openPullRequest: async () => '17', mergePullRequest: async () => {},
+    getQualityGateStatus: async () => true, sleep: async () => {},
+    ...overrides,
+  };
+}
+
+function callArguments(record: { name: string; args: unknown[] }): Record<string, unknown> {
+  return Object.fromEntries(record.args.map((argument, index) => [index, argument]));
+}
+
+test('branch and settlement rules fail closed on each missing merge condition', () => {
+  equal(branchForIssue('S-123.a'), 'crew/S-123.a');
+  for (const key of ['', 'bad/key', 'bad key', '-bad', 'bad\nkey']) throwsForBranch(key);
+  equal(settleJob(facts).status, 'merged');
+  deepEqual(settleJob({ ...facts, checks: { ...facts.checks, passed: false, reason: 'Tests failed.' } }).status, 'dropped');
+  equal(settleJob({ ...facts, qualityGateOk: false }).status, 'left_open');
+  equal(settleJob({ ...facts, review: { approved: false, reason: 'Wrong abstraction.' } }).reason, 'Reviewer rejected: Wrong abstraction.');
+  equal(settleJob({ ...facts, reviewValid: false }).status, 'left_open');
+});
+
+function throwsForBranch(value: string): void {
+  let threw = false;
+  try { branchForIssue(value); } catch { threw = true; }
+  equal(threw, true, `unsafe issue key should fail: ${JSON.stringify(value)}`);
+}
+
+test('structured tool results and reviewer decisions reject malformed output', () => {
+  const result = { exitCode: 0, summary: 'Fixed.', sessionId: 'session-1' };
+  deepEqual(readTirionResult({ toolResults: [{ name: 'run_tirion', ok: true, content: JSON.stringify(result) }] }), result);
+  deepEqual(readTirionResult({ toolResults: [{ name: 'run_tirion', ok: true, content: result }] }), result);
+  equal(readTirionResult({ content: 'claimed to fix it' }), null);
+  deepEqual(readReviewDecision({ approved: true, reason: 'Focused.' }), { approved: true, reason: 'Focused.' });
+  equal(readReviewDecision({ approved: true }).approved, false);
+  equal(readReviewDecision(null).approved, false);
+  deepEqual(readJobResult({ status: 'left_open', issueKey: 'S123', branch: 'crew/S123', reason: 'Gate failed.', prNumber: '17' }), {
+    status: 'left_open', issueKey: 'S123', branch: 'crew/S123', reason: 'Gate failed.', prNumber: '17',
+  });
+  rejects(async () => readJobResult({ status: 'unknown' }), /no settlement result/);
+});
+
+test('the graph contains only the seven specified job steps and skips publish after a failed check', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-check-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const tools = createJobTools({
+    config, input, effectsPath: path.join(directory, 'effects.jsonl'),
+    record: async () => {},
+    deps: dependencies(path.join(directory, 'worktree')) as JobDependencies,
+  }, providers);
+  const workflow = defineJobWorkflow(tools);
+  deepEqual(workflow.nodes.map((node) => node.id), ['input', 'pick', 'fix', 'check', 'publish', 'gate', 'review', 'settle']);
+  const execution = await runJob(config, input, {
+    checkpointDir: directory, providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), { runTests: async () => false }),
+  });
+  equal(execution.result.status, 'dropped');
+  equal(execution.result.reason, 'Target tests failed.');
+  const effects = JSON.parse(`[${(await readFile(path.join(directory, 'effects.jsonl'), 'utf8')).trim().split('\n').join(',')}]`) as EffectRecord[];
+  deepEqual(effects.map((effect) => effect.step), ['pick', 'fix', 'check', 'settle']);
+});
+
+test('publish is idempotent when the pull request already exists', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-publish-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  let commits = 0;
+  let pushes = 0;
+  let opens = 0;
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '{"approved":false,"reason":"Existing PR needs review."}'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      findPullRequest: async () => '19',
+      commit: async () => { commits += 1; }, push: async () => { pushes += 1; }, openPullRequest: async () => { opens += 1; return 'wrong'; },
+    }),
+  });
+  equal(execution.result.prNumber, '19');
+  equal(execution.result.status, 'left_open');
+  deepEqual([commits, pushes, opens], [0, 0, 0]);
+});
+
+test('publish reuses an existing remote branch and only opens its missing pull request', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-existing-branch-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const calls: Array<{ name: string; args: unknown[] }> = [];
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '{"approved":false,"reason":"Needs another pass."}'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      branchExistsOnOrigin: async (...args) => { calls.push({ name: 'branchExistsOnOrigin', args }); return true; },
+      commit: async (...args) => { calls.push({ name: 'commit', args }); },
+      push: async (...args) => { calls.push({ name: 'push', args }); },
+      openPullRequest: async (...args) => { calls.push({ name: 'openPullRequest', args }); return '23'; },
+    }),
+  });
+  equal(execution.result.prNumber, '23');
+  deepEqual(calls.map((call) => call.name), ['branchExistsOnOrigin', 'openPullRequest']);
+  deepEqual(calls[0]?.args, ['crew/S123', 5000, '/repo']);
+});
+
+test('publish fails closed when remote-branch lookup cannot determine reuse', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-branch-failure-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  let opened = 0;
+  await rejects(runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      branchExistsOnOrigin: async () => { throw new Error('remote lookup unavailable'); },
+      openPullRequest: async () => { opened += 1; return '17'; },
+    }),
+  }), /remote lookup unavailable/);
+  equal(opened, 0);
+});
+
+test('SIGKILL during review resumes from disk without repeating any finished effect', { timeout: 30000 }, async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-sigkill-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const workerPath = path.resolve('test/fixtures/job-worker.ts');
+  const first = spawn(process.execPath, ['--import', 'tsx', workerPath, directory], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  first.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  const marker = path.join(directory, 'review.started');
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    try {
+      const pid = Number(await readFile(marker, 'utf8'));
+      strictEqual(pid, first.pid);
+      break;
+    } catch (error) {
+      if (first.exitCode !== null || first.signalCode !== null) throw new Error(`Worker exited before review: ${stderr}`);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  try { await readFile(marker, 'utf8'); } catch { throw new Error(`Worker never reached review: ${stderr}`); }
+  const saved = JSON.parse(await readFile(checkpointPath(input.issueKey, directory), 'utf8')) as JobCheckpoint;
+  deepEqual(saved.checkpoint.completedNodeIds, ['input', 'pick', 'fix', 'check', 'publish', 'gate']);
+  equal(saved.checkpoint.nextNodeIds.includes('review'), true);
+  const killed = first.kill('SIGKILL');
+  equal(killed, true);
+  const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    first.once('error', reject);
+    first.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  deepEqual(exit, { code: null, signal: 'SIGKILL' });
+
+  const second = spawn(process.execPath, ['--import', 'tsx', workerPath, directory, 'resume'], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+  let resumeError = '';
+  second.stderr.on('data', (chunk: Buffer) => { resumeError += chunk.toString(); });
+  const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    second.once('error', reject);
+    second.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  deepEqual(result, { code: 0, signal: null }, `Resume failed: ${resumeError}`);
+  const calls = (await readFile(path.join(directory, 'calls.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { name: string; args: unknown[] });
+  deepEqual(calls.map((call) => call.name), ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiffStats', 'getDiff', 'findPullRequest', 'branchExistsOnOrigin', 'commit', 'push', 'openPullRequest', 'getQualityGateStatus', 'mergePullRequest']);
+  deepEqual(callArguments(calls.find((call) => call.name === 'addWorktree')!), { 0: 'crew/S123', 1: path.join(directory, 'worktree'), 2: 300000, 3: process.cwd() });
+  deepEqual(callArguments(calls.find((call) => call.name === 'mergePullRequest')!), { 0: '17', 1: 300000 });
+  const effects = (await readFile(path.join(directory, 'effects.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as EffectRecord);
+  deepEqual(effects.map((effect) => effect.step), ['pick', 'fix', 'check', 'publish', 'gate', 'review', 'settle']);
+  for (const step of ['pick', 'fix', 'check', 'publish', 'gate', 'settle']) {
+    equal(effects.filter((effect) => effect.step === step).length, 1, `${step} must not run twice after SIGKILL`);
+  }
+  const completed = (await readFile(path.join(directory, 'completed.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { result: { status: string }; resumed: boolean });
+  equal(completed.length, 1);
+  equal(completed[0]?.result.status, 'merged');
+  equal(completed[0]?.resumed, true);
+  ok(saved.checkpoint.state.toolJournalRunId);
+});

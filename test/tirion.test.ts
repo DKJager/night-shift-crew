@@ -37,7 +37,7 @@ test('runTirion should execute tirion command and parse result', async () => {
     spawnCalledWith = { command, args, options };
     
     equal(command, 'tirion');
-    deepEqual(args, ['--prompt', 'test-prompt.txt', '--format', 'jsonl', '--access', 'workspace']);
+    deepEqual(args, ['--prompt', '@test-prompt.txt', '--format', 'jsonl', '--access', 'workspace']);
     
     spawnedProcess = new MockChildProcess();
     

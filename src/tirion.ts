@@ -15,7 +15,7 @@ export function setSpawnImplementation(impl: typeof spawn): void {
   spawnImpl = impl;
 }
 
-export async function runTirion(promptFile: string, timeoutMs: number): Promise<TirionResult> {
+export async function runTirion(promptFile: string, timeoutMs: number, cwd?: string): Promise<TirionResult> {
   return new Promise((resolve, reject) => {
     // Allow-listed environment variables
     const env = {
@@ -25,12 +25,13 @@ export async function runTirion(promptFile: string, timeoutMs: number): Promise<
     };
     
     const child = spawnImpl('tirion', [
-      '--prompt', promptFile,
+      '--prompt', `@${promptFile}`,
       '--format', 'jsonl',
       '--access', 'workspace'
     ], {
       env,
-      timeout: timeoutMs
+      timeout: timeoutMs,
+      ...(cwd === undefined ? {} : { cwd })
     });
     
     let stdoutData = '';
@@ -61,20 +62,20 @@ export async function runTirion(promptFile: string, timeoutMs: number): Promise<
           resolve({
             sessionId: result.sessionId || '',
             summary: result.summary || '',
-            exitCode: code || 0
+            exitCode: code ?? 1
           });
         } else {
           resolve({
             sessionId: '',
             summary: `Command completed with exit code ${code}. Stderr: ${stderrData}`,
-            exitCode: code || 0
+            exitCode: code ?? 1
           });
         }
       } catch (parseError) {
         resolve({
           sessionId: '',
           summary: `Command completed with exit code ${code}. Output parsing failed: ${parseError instanceof Error ? parseError.message : String(parseError)}. Stderr: ${stderrData}`,
-          exitCode: code || 0
+          exitCode: code ?? 1
         });
       }
     });

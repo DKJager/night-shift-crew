@@ -1,0 +1,70 @@
+import path from 'node:path';
+import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { functionModel } from '@future-agi/omega-core/testing';
+import type { Config } from '../../src/config.js';
+import { runJob, type JobDependencies, type JobInput } from '../../src/job.js';
+
+const directory = process.argv[2];
+if (directory === undefined) throw new Error('A job fixture directory is required.');
+const input: JobInput = {
+  issueKey: 'S123', runId: 'crash-test', file: 'src/example.ts', instruction: 'Fix the one reported issue.',
+};
+const config: Config = {
+  sonarHost: 'https://sonar.example.test', sonarToken: 'test-sonar-token',
+  githubToken: 'test-github-token', githubOwner: 'owner', githubRepo: 'repository',
+  omegaApiKey: 'test-model-key', omegaModelEndpoint: 'https://models.example.test/v1',
+  scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
+  fixerModelMaker: 'Maker A', reviewerModelMaker: 'Maker B', tirionAccessToken: 'test-tirion-token',
+  maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 20,
+};
+const recordCall = async (name: string, args: unknown[]): Promise<void> => {
+  await appendFile(path.join(directory, 'calls.jsonl'), JSON.stringify({ name, args }) + '\n', 'utf8');
+};
+const dependencies: Partial<JobDependencies> = {
+  addWorktree: async (...args) => { await recordCall('addWorktree', args); await mkdir(args[1], { recursive: true }); },
+  createWorktree: async (...args) => { await recordCall('createWorktree', args); await mkdir(args[1], { recursive: true }); },
+  runTirion: async (...args) => { await recordCall('runTirion', args); return { exitCode: 0, summary: 'Fix delegated to Tirion.', sessionId: 'session-1' }; },
+  runTests: async (...args) => { await recordCall('runTests', args); return true; },
+  checkDiffLimits: async (...args) => { await recordCall('checkDiffLimits', args); return { withinLimits: true, files: 1, lines: 4 }; },
+  checkChangedFiles: async (...args) => { await recordCall('checkChangedFiles', args); return true; },
+  getDiffStats: async (...args) => { await recordCall('getDiffStats', args); return { files: 1, lines: 4 }; },
+  getDiff: async (...args) => { await recordCall('getDiff', args); return 'diff --git a/src/example.ts b/src/example.ts\n+const fixed = true;'; },
+  branchExistsOnOrigin: async (...args) => { await recordCall('branchExistsOnOrigin', args); return false; },
+  commit: async (...args) => { await recordCall('commit', args); },
+  push: async (...args) => { await recordCall('push', args); },
+  findPullRequest: async (...args) => { await recordCall('findPullRequest', args); return null; },
+  openPullRequest: async (...args) => { await recordCall('openPullRequest', args); return '17'; },
+  mergePullRequest: async (...args) => { await recordCall('mergePullRequest', args); },
+  getQualityGateStatus: async (...args) => { await recordCall('getQualityGateStatus', args); return true; },
+  sleep: async () => {},
+  gatePolls: 1,
+};
+const unused = (id: string) => functionModel({ id, respond: () => 'unused' });
+const fixer = functionModel({ id: 'crew-fixer', respond: (_request, { call }) => call === 1
+  ? { content: 'Delegating the fix.', toolCalls: [{ id: 'fix-call', name: 'run_tirion', arguments: {
+    instruction: input.instruction, file: input.file, branch: 'crew/S123',
+  } }] }
+  : 'The fix was delegated to Tirion.' });
+const reviewer = functionModel({ id: 'crew-reviewer', respond: async (request) => {
+  const prompt = request.messages.map((message) => message.content).join('\n');
+  await writeFile(path.join(directory, 'review-prompt.txt'), prompt, 'utf8');
+  if (!prompt.includes('+const fixed = true;')) throw new Error('Reviewer did not receive the actual diff.');
+  if (process.argv[3] !== 'resume') {
+    await writeFile(path.join(directory, 'review.started'), process.pid.toString(), 'utf8');
+    await new Promise(() => {});
+  }
+  return '{"approved":true,"reason":"Focused fix; local checks and SonarQube pass."}';
+} });
+const providers = [unused('crew-scout'), fixer, reviewer, unused('crew-reporter')];
+try {
+  const result = await runJob(config, input, {
+    checkpointDir: directory,
+    worktreeDir: path.join(directory, 'worktree'),
+    dependencies,
+    providers,
+  });
+  await appendFile(path.join(directory, 'completed.jsonl'), JSON.stringify(result) + '\n', 'utf8');
+} catch (error) {
+  await writeFile(path.join(directory, 'worker-error.json'), JSON.stringify({ error: error instanceof Error ? error.stack : String(error) }, null, 2), 'utf8');
+  process.exitCode = 1;
+}

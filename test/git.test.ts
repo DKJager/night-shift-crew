@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { deepEqual, equal, rejects } from 'node:assert';
-import { addWorktree, removeWorktree, getDiffStats, commit, push, setExecFileImplementation } from '../src/git.js';
+import { addWorktree, branchExistsOnOrigin, removeWorktree, getDiff, getDiffStats, commit, push, setExecFileImplementation } from '../src/git.js';
 
 // Store original env
 const originalEnv = process.env;
@@ -78,6 +78,30 @@ test('getDiffStats should parse git diff output', async () => {
   
   const stats = await getDiffStats();
   deepEqual(stats, { files: 2, lines: 15 });
+});
+
+test('getDiff reads the actual working-tree patch in the target worktree', async () => {
+  let executedCommand: { command: string; args: string[]; options: object } | undefined;
+  setExecFileImplementation((async (command: string, args: string[], options: object) => {
+    executedCommand = { command, args, options };
+    return { stdout: 'diff --git a/src/a.ts b/src/a.ts\n+fixed', stderr: '' };
+  }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
+  equal(await getDiff(4000, '/worktree'), 'diff --git a/src/a.ts b/src/a.ts\n+fixed');
+  deepEqual(executedCommand, { command: 'git', args: ['diff', '--no-ext-diff', '--no-color'], options: { timeout: 4000, cwd: '/worktree' } });
+});
+
+test('branchExistsOnOrigin distinguishes a remote branch, absence, and lookup failure', async () => {
+  const calls: unknown[][] = [];
+  setExecFileImplementation((async (...args: unknown[]) => {
+    calls.push(args);
+    return { stdout: 'abc123\trefs/heads/crew/S123\n', stderr: '' };
+  }) as Parameters<typeof setExecFileImplementation>[0]);
+  equal(await branchExistsOnOrigin('crew/S123', 4000, '/repo'), true);
+  deepEqual(calls[0]?.slice(0, 3), ['git', ['ls-remote', '--exit-code', '--heads', 'origin', 'refs/heads/crew/S123'], { timeout: 4000, cwd: '/repo' }]);
+  setExecFileImplementation((async () => { throw Object.assign(new Error('not found'), { code: 2 }); }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
+  equal(await branchExistsOnOrigin('crew/missing'), false);
+  setExecFileImplementation((async () => { throw new Error('network failed'); }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
+  await rejects(() => branchExistsOnOrigin('crew/S123'), /Failed to check remote branch: network failed/);
 });
 
 test('commit should execute git add and git commit commands', async () => {
