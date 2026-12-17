@@ -32,6 +32,7 @@ import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha
 import { findPullRequest, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
 import { getQualityGateDetails, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
+import { parseModelJson } from './model-json.js';
 
 function defaultNightlyBranch(): string {
   return `night/${new Date().toISOString().slice(0, 10)}`;
@@ -407,6 +408,11 @@ function parseJsonText(value: unknown): unknown {
   try { return JSON.parse(value) as unknown; } catch { return null; }
 }
 
+function parseReviewText(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try { return parseModelJson(value); } catch { return null; }
+}
+
 export function readTirionResult(value: unknown): TirionResult | null {
   const output = object(value);
   for (const candidate of output.toolResults === undefined ? [] : Array.isArray(output.toolResults) ? output.toolResults : []) {
@@ -604,7 +610,7 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
     checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, prState: { type: ['string', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
   }, async (value) => {
     const checks = readCheck(value.checks);
-    const review = parseJsonText(value.review);
+    const review = parseReviewText(value.review);
     const reviewed = readReviewDecision(review);
     Object.assign(evidence.reviewer, reviewEvidence(reviewed, checks.passed && validReview(review)));
     const result = text(value.prState) === 'merged'
@@ -716,6 +722,49 @@ function finalResult(saved: JobCheckpoint): JobResult | undefined {
   return settlement.status === undefined ? undefined : readJobResult(settlement);
 }
 
+function responseText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((part) => typeof part === 'object' && part !== null && 'text' in part && typeof part.text === 'string' ? part.text : '').join('');
+}
+
+function reviewerDecision(response: { content: unknown; toolCalls?: readonly unknown[] }): ReviewDecision {
+  if (response.toolCalls !== undefined && response.toolCalls.length > 0) throw new Error('Reviewer returned tool calls instead of a JSON decision.');
+  const decision = parseModelJson(responseText(response.content));
+  if (!validReview(decision)) throw new Error('Reviewer returned an invalid structured decision.');
+  return readReviewDecision(decision);
+}
+
+function retryMalformedReviewer(provider: ModelProvider): ModelProvider {
+  return {
+    ...provider,
+    // Omega synthesizes a stream from generate when stream is absent. One
+    // validation point therefore covers both streaming and non-streaming runs.
+    stream: undefined,
+    generate: async (request) => {
+      let retryMessages = request.messages;
+      let lastError = 'Reviewer returned an invalid structured decision.';
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const response = await provider.generate({ ...request, messages: retryMessages, tools: [] });
+        try {
+          const decision = reviewerDecision(response);
+          return { ...response, content: JSON.stringify(decision), toolCalls: undefined };
+        } catch (error) {
+          lastError = errorText(error);
+          if (attempt === 0) {
+            retryMessages = [...request.messages,
+              { role: 'assistant', content: response.content },
+              { role: 'user', content: 'Your answer was not a valid review decision. Answer with raw JSON only: {"approved":true|false,"reason":"one specific reason"}. No Markdown fence or other text.' },
+            ];
+          }
+        }
+      }
+      const reason = `Reviewer answer remained malformed after one retry: ${lastError}`;
+      return { content: JSON.stringify({ approved: false, reason }) };
+    },
+  };
+}
+
 function runnerFor(
   jobTools: JobTools,
   providers: readonly ModelProvider[],
@@ -726,7 +775,7 @@ function runnerFor(
   const registry = new ToolRegistry({ validateInput: true });
   for (const definition of jobTools.tools) registry.register(definition);
   const providerRegistry = new ProviderRegistry();
-  for (const provider of providers) providerRegistry.register(provider);
+  for (const provider of providers) providerRegistry.register(provider.id === 'crew-reviewer' ? retryMalformedReviewer(provider) : provider);
   const runtime = new OmegaRuntime({ tools: registry, providers: providerRegistry, journal: { store: journal, runId: journalRunId } });
   return new AgentWorkflowRunner({
     runtime,

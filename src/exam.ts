@@ -5,6 +5,7 @@ import { chatCompletionsModel, runAgent, type ContentPart, type ModelProvider } 
 import { createReviewerAgent } from './agents.js';
 import { loadConfig, type Config } from './config.js';
 import { writeJsonFile } from './store.js';
+import { parseModelJson } from './model-json.js';
 
 export interface ReviewerExamCase {
   id: number;
@@ -98,7 +99,7 @@ function configuredReviewer(config: Config, supplied?: ModelProvider): (examCase
   return async (examCase) => {
     const result = await runAgent(agent, `Review this proposed fix for correctness.\n\n${examCase.source}`, { providers: [provider] });
     const text = responseText(result.content);
-    try { return JSON.parse(text) as unknown; } catch { throw new Error('Reviewer returned malformed JSON.'); }
+    try { return parseModelJson(text); } catch (error) { throw new Error('Reviewer returned malformed JSON.', { cause: error }); }
   };
 }
 

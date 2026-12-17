@@ -10,6 +10,7 @@ import { runJob, type EffectRecord, type JobCheckpoint, type JobExecution, type 
 import { searchIssues, type SonarIssue } from './sonar.js';
 import { writeMorningReports, type LedgerEntry, type TokenUsage } from './report.js';
 import { defaultNightlyDependencies, Nightly, readNightlyState, type NightlyDependencies } from './nightly.js';
+import { parseModelJson } from './model-json.js';
 
 export interface ShiftState {
   runId: string;
@@ -93,10 +94,10 @@ function responseContent(value: unknown): string {
   return value.map((part) => typeof part === 'object' && part !== null && 'text' in part && typeof part.text === 'string' ? part.text : '').join('');
 }
 
-function rankedJobs(issues: readonly SonarIssue[], answer: string): NightJob[] {
+export function rankedJobs(issues: readonly SonarIssue[], answer: string): NightJob[] {
   const selected = selectSafeJobs(issues);
   let parsed: unknown;
-  try { parsed = JSON.parse(answer); } catch { return selected.jobs; }
+  try { parsed = parseModelJson(answer); } catch { return selected.jobs; }
   if (typeof parsed !== 'object' || parsed === null || !('ranked' in parsed) || !Array.isArray(parsed.ranked)) return selected.jobs;
   const rank = new Map<string, number>();
   for (const [index, item] of parsed.ranked.entries()) {

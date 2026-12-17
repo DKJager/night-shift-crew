@@ -144,6 +144,38 @@ test('writes a complete evidence bundle and readable PR summary with a nightly b
   ok(body.includes('person must sign off'));
 });
 
+test('a fenced reviewer answer parses once and a malformed answer retries then fails closed', async (context) => {
+  const fencedDirectory = await mkdtemp(path.join(tmpdir(), 'night-shift-fenced-review-'));
+  context.after(() => rm(fencedDirectory, { recursive: true, force: true }));
+  const fenced = await runJob(config, input, {
+    checkpointDir: fencedDirectory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '```json\n{"approved":true,"reason":"Focused and correct."}\n```'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(fencedDirectory, 'worktree')),
+  });
+  equal(fenced.result.status, 'merged');
+
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-malformed-review-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const answers = ['not JSON', '{"approved":"yes","reason":""}'];
+  const reviewer = functionModel({ id: 'crew-reviewer', respond: (_request, { call }) => answers[call - 1] ?? 'unused' });
+  let settles = 0;
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), reviewer, provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree')),
+    onEffect: async (effect) => { if (effect.step === 'settle') settles += 1; },
+  });
+  equal(reviewer.calls, 2, 'the malformed reviewer answer is retried exactly once');
+  equal(execution.result.status, 'left_open');
+  equal(execution.result.reason, 'Reviewer rejected: Reviewer answer remained malformed after one retry: Reviewer returned an invalid structured decision.');
+  equal(settles, 1, 'the job settles and the night can continue');
+  const retryPrompt = reviewer.requests[1]?.messages.at(-1)?.content;
+  ok(typeof retryPrompt === 'string' && retryPrompt.includes('raw JSON only'));
+  const evidence = JSON.parse(await readFile(path.join(directory, 'evidence', 'S123.json'), 'utf8')) as { reviewer: { decision: string; reason: string } };
+  equal(evidence.reviewer.decision, 'rejected');
+  ok(evidence.reviewer.reason.includes('after one retry'));
+});
+
 test('partial failed-job evidence retains null PR and gate values rather than guessing', async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-evidence-failed-'));
   context.after(() => rm(directory, { recursive: true, force: true }));

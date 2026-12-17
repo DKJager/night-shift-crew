@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { ModelRequest } from '@future-agi/omega-core';
 import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../src/config.js';
-import { currentShift, ledgerModelProvider, resumeNightShift, runNightShift, type CrewOptions } from '../src/crew.js';
+import { currentShift, ledgerModelProvider, rankedJobs, resumeNightShift, runNightShift, type CrewOptions } from '../src/crew.js';
 import { Nightly, type NightlyDependencies } from '../src/nightly.js';
 import type { JobCheckpoint, JobExecution, JobInput, JobOptions } from '../src/job.js';
 import type { LedgerEntry } from '../src/report.js';
@@ -186,6 +186,40 @@ test('new jobs use the nightly base and a failed nightly condition prevents scou
       equal(stopped.calls.some((call) => call.name === 'scout' || call.name === 'runJob'), false);
     } finally { await rm(stoppedDirectory, { recursive: true, force: true }); }
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a malformed-review rejection leaves the job open and the night continues', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-malformed-review-'));
+  try {
+    const attempted: string[] = [];
+    const { dependencies } = harness({
+      scout: async () => [
+        { issueKey: 'S1', file: 'src/a.ts', instruction: 'Fix A.' },
+        { issueKey: 'S2', file: 'src/b.ts', instruction: 'Fix B.' },
+      ],
+      runJob: async (_config, job) => {
+        attempted.push(job.issueKey);
+        if (job.issueKey === 'S2') dependencies.now = () => new Date('2026-04-02T01:00:00.000Z');
+        return {
+          result: {
+            status: 'left_open', issueKey: job.issueKey, branch: `crew/${job.issueKey}`, prNumber: '17',
+            reason: 'Reviewer rejected: Reviewer answer remained malformed after one retry: Model answer does not contain valid JSON.',
+          },
+          resumed: false,
+        };
+      },
+    }, directory);
+    await runNightShift(config, options(directory, dependencies));
+    deepEqual(attempted, ['S1', 'S2']);
+    equal((await currentShift(options(directory, dependencies)))?.status, 'finished');
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('the scout parser accepts one fence and fails closed on prose around a fence', () => {
+  const issues = [issue, { ...issue, key: 'S2', component: 'repo:src/b.ts' }];
+  const fenced = '```json\n{"ranked":[{"issueKey":"S2","reason":"Small."}]}\n```';
+  deepEqual(rankedJobs(issues, fenced).map((job) => job.issueKey), ['S2', 'S1']);
+  deepEqual(rankedJobs(issues, `Here is my ranking:\n${fenced}`).map((job) => job.issueKey), ['S1', 'S2']);
 });
 
 test('model usage is recorded from provider responses, never estimated', async () => {

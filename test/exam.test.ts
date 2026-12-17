@@ -86,7 +86,7 @@ test('runs the cases through the configured Omega reviewer and preserves its dec
     respond: (request) => {
       const prompt = request.messages.at(-1)?.content;
       prompts.push(typeof prompt === 'string' ? prompt : '');
-      return JSON.stringify({ approved: !prompts.at(-1)?.includes('Case 5'), reason: 'Reviewed the supplied code.' });
+      return `\`\`\`json\n${JSON.stringify({ approved: !prompts.at(-1)?.includes('Case 5'), reason: 'Reviewed the supplied code.' })}\n\`\`\``;
     },
   });
   const cases = parseReviewerCases(await fixture()).slice(0, 4);

@@ -90,7 +90,7 @@ export function createReviewerAgent(config: Config, provider?: ModelProvider): O
   }
   return agent({
     id: 'reviewer', name: 'Reviewer', model: provider?.id ?? 'crew-reviewer',
-    instructions: `You are a ${config.reviewerModelMaker} reviewer, independent of the ${config.fixerModelMaker} fixer. Read the issue, actual diff and test result. Return approved true only for a correct, focused fix; otherwise return false with one specific reason. Never approve merely because tests passed.`,
+    instructions: `You are a ${config.reviewerModelMaker} reviewer, independent of the ${config.fixerModelMaker} fixer. Read the issue, actual diff and test result. Return approved true only for a correct, focused fix; otherwise return false with one specific reason. Never approve merely because tests passed. Answer with raw JSON only: {"approved":true|false,"reason":"one specific reason"}. Do not use Markdown fences or surrounding prose.`,
     tools: [], memory: false, skills: [],
     output: jsonObjectOutput({ approved: 'boolean', reason: 'string' }, {
       parse: (value) => {

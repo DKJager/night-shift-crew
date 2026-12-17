@@ -37,6 +37,7 @@ test('individual factories preserve their roles and create the OpenAI-compatible
   equal(createScoutAgent(config).spec.model, 'crew-scout');
   equal(createFixerAgent(config, tool).spec.tools?.[0], 'run_tirion');
   equal(createReviewerAgent(config).spec.instructions.includes('independent'), true);
+  equal(createReviewerAgent(config).spec.instructions.includes('raw JSON only'), true);
   equal(createReporterAgent(config).spec.instructions.includes('ledger'), true);
 });
 
