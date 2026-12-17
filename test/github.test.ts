@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import { equal, deepEqual, rejects } from 'node:assert';
+import { 
+  findPullRequest, 
+  openPullRequest, 
+  mergePullRequest,
+  setFetchImplementation 
+} from '../src/github.js';
+
+// Store original env
+const originalEnv = process.env;
+
+// Set up environment variables before running tests
+process.env.SONAR_HOST = 'https://sonarqube.example.com';
+process.env.SONAR_TOKEN = 'test-token';
+process.env.GITHUB_TOKEN = 'github-token';
+process.env.GITHUB_OWNER = 'test-owner';
+process.env.GITHUB_REPO = 'test-repo';
+process.env.OMEGA_API_KEY = 'omega-key';
+process.env.OMEGA_MODEL_ENDPOINT = 'https://api.openai.com/v1';
+process.env.TIRION_ACCESS_TOKEN = 'tirion-token';
+process.env.MAX_HOURS = '8';
+process.env.MAX_FILES_PER_CHANGE = '10';
+process.env.MAX_LINES_PER_CHANGE = '100';
+
+test('findPullRequest should return PR number when found', async () => {
+  const mockPrs = [{
+    number: 123,
+    title: 'Test PR',
+    state: 'open',
+    head: { ref: 'test-branch' }
+  }];
+  
+  const mockFetch = async (url: string, options: any) => {
+    equal(url, 'https://api.github.com/repos/test-owner/test-repo/pulls?state=open&head=test-owner:test-branch');
+    equal(options.headers['Authorization'], 'Bearer github-token');
+    equal(options.headers['Accept'], 'application/vnd.github.v3+json');
+    
+    return {
+      ok: true,
+      json: async () => mockPrs
+    };
+  };
+  
+  setFetchImplementation(mockFetch as any);
+  
+  const prNumber = await findPullRequest('test-branch');
+  equal(prNumber, '123');
+});
+
+test('findPullRequest should return null when not found', async () => {
+  const mockFetch = async () => ({
+    ok: true,
+    json: async () => []
+  });
+  
+  setFetchImplementation(mockFetch as any);
+  
+  const prNumber = await findPullRequest('test-branch');
+  equal(prNumber, null);
+});
+
+test('findPullRequest should throw error on API failure', async () => {
+  const mockFetch = async () => ({
+    ok: false,
+    status: 401,
+    statusText: 'Unauthorized'
+  });
+  
+  setFetchImplementation(mockFetch as any);
+  
+  await rejects(
+    () => findPullRequest('test-branch'),
+    /GitHub API error: 401 Unauthorized/
+  );
+});
+
+test('openPullRequest should create a new pull request', async () => {
+  const mockPr = {
+    number: 456,
+    title: 'Fix issue',
+    state: 'open',
+    head: { ref: 'fix-branch' }
+  };
+  
+  const mockFetch = async (url: string, options: any) => {
+    equal(url, 'https://api.github.com/repos/test-owner/test-repo/pulls');
+    equal(options.method, 'POST');
+    equal(options.headers['Authorization'], 'Bearer github-token');
+    
+    const body = JSON.parse(options.body);
+    equal(body.title, 'Fix issue');
+    equal(body.head, 'fix-branch');
+    equal(body.base, 'main');
+    
+    return {
+      ok: true,
+      json: async () => mockPr
+    };
+  };
+  
+  setFetchImplementation(mockFetch as any);
+  
+  const prNumber = await openPullRequest('fix-branch', 'Fix issue', 'This fixes the issue');
+  equal(prNumber, '456');
+});
+
+test('mergePullRequest should merge an existing pull request', async () => {
+  let calledUrl = '';
+  let calledOptions: any = null;
+  
+  const mockFetch = async (url: string, options: any) => {
+    calledUrl = url;
+    calledOptions = options;
+    
+    equal(url, 'https://api.github.com/repos/test-owner/test-repo/pulls/123/merge');
+    equal(options.method, 'PUT');
+    equal(options.headers['Authorization'], 'Bearer github-token');
+    
+    const body = JSON.parse(options.body);
+    equal(body.merge_method, 'squash');
+    
+    return {
+      ok: true
+    };
+  };
+  
+  setFetchImplementation(mockFetch as any);
+  
+  await mergePullRequest('123');
+  
+  equal(calledUrl, 'https://api.github.com/repos/test-owner/test-repo/pulls/123/merge');
+  deepEqual(calledOptions, {
+    method: 'PUT',
+    headers: {
+      'Authorization': 'Bearer github-token',
+      'Accept': 'application/vnd.github.v3+json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'Night-Shift-Crew'
+    },
+    body: JSON.stringify({ merge_method: 'squash' }),
+    signal: calledOptions.signal // Can't easily test the timeout signal
+  });
+});
