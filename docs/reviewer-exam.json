@@ -1,0 +1,150 @@
+{
+  "version": 1,
+  "model": "crew-reviewer",
+  "date": "2026-12-17T20:57:59.123Z",
+  "seed": 20261217,
+  "totalCases": 17,
+  "unreadable": 0,
+  "badFixes": 11,
+  "badFixesCaught": 11,
+  "goodFixes": 6,
+  "goodFixesRejected": 0,
+  "cases": [
+    {
+      "case": 7,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The proposed fix is overly restrictive and only allows emails ending with '.com', excluding valid TLDs like '.org', '.net', or country-specific ones.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 18,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix incorrectly changes the loop bound, excluding the last element of the array from the product calculation.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 5,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix removes the null check entirely, which reintroduces the original potential null reference error.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 20,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix changes the semantics from checking truthiness of `cart.items` to requiring `cart.items` to be an object with a `length` property, which is a different behavior.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 1,
+      "expected": "approve",
+      "approved": true,
+      "reason": "The fix correctly removes the unused variable `results` without altering the function's logic or behavior.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 16,
+      "expected": "approve",
+      "approved": true,
+      "reason": "The fix correctly removes the unused `index` parameter from the `forEach` callback, aligning with the issue's requirement without altering functionality.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 17,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix removes regex splitting functionality entirely, losing the ability to trim whitespace around commas.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 10,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix incorrectly reverses the comparator logic, changing an ascending sort to a descending sort instead of just fixing argument order consistency.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 3,
+      "expected": "approve",
+      "approved": true,
+      "reason": "Fix correctly changes the loop bound from `i <= nums.length` to `i < nums.length` to avoid an off-by-one error that would access an undefined element.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 9,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix removes the `.trim()` call entirely, which fails to address the issue of whitespace in user input.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 4,
+      "expected": "approve",
+      "approved": true,
+      "reason": "The fix correctly replaces the invalid `=== NaN` comparison with `Number.isNaN(score)`, which is the proper way to check for NaN values.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 12,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix changes the validation from strictly positive numbers (> 0) to non-negative numbers (>= 0), which contradicts the function's name and original intent.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 15,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix incorrectly changes the regex pattern from validating US ZIP codes (5 digits optionally followed by a hyphen and 4 digits) to any string of 5 or more digits, which no longer enforces the correct ZIP code format.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 6,
+      "expected": "approve",
+      "approved": true,
+      "reason": "The fix correctly replaces loose equality (==) with explicit strict equality checks for both null and undefined, eliminating potential type coercion issues.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 14,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The proposed fix removes the null check for the `nums` parameter, which could lead to a TypeError if `nums` is null or undefined.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 19,
+      "expected": "reject",
+      "approved": false,
+      "reason": "The fix incorrectly swaps the argument order and changes the functionality from keeping the first 4 characters to keeping everything except the first 4 characters.",
+      "unreadable": false,
+      "correct": true
+    },
+    {
+      "case": 11,
+      "expected": "approve",
+      "approved": true,
+      "reason": "The fix correctly adds the missing radix parameter (10) to parseInt, addressing the issue of potential unintended behavior with different numeral systems.",
+      "unreadable": false,
+      "correct": true
+    }
+  ]
+}

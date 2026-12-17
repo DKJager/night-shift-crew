@@ -51,7 +51,7 @@ Every step is checkpointed to disk, and outside effects are idempotent and recor
 
 ## Setup
 
-1. Copy `.env.example` to `.env` and configure all required environment variables:
+1. Copy `.env.example` to `.env` and fill in the required values. Export them into your shell (for example, `set -a; source .env; set +a`); the application reads these variables from its process environment:
 
 ```bash
 # SonarQube Cloud settings
@@ -91,12 +91,24 @@ MAX_FILES_PER_CHANGE=10
 MAX_LINES_PER_CHANGE=100
 ```
 
-2. Install dependencies:
+2. Install the locked dependencies:
 ```bash
-npm install
+npm ci
 ```
 
-3. Ensure your target repository has a test command that can be run (configured via `PREPARE_COMMAND` if needed)
+3. Ensure the target repository defines `npm test`. If its fresh worktree needs dependencies installed first, set `PREPARE_COMMAND` (for example, `npm ci`).
+
+## How a judge can test this in five minutes
+
+With Node.js >= 22.18, npm, and git installed, run these commands from the project root:
+
+```bash
+npm ci
+npm test
+npm run chaos -- --quick
+```
+
+`npm test` runs the offline unit tests. Quick chaos mode runs six real-SIGKILL recovery checks against simulated GitHub, SonarQube, and Tirion services with real git repositories. Neither command needs live service credentials.
 
 ## Running
 
@@ -107,17 +119,19 @@ npm start
 
 Resume a shift after a crash:
 ```bash
-npm run resume
+npm start -- resume
 ```
 
-Generate a morning report:
+Generate a morning report for the current shift:
 ```bash
-npm run report
+npm start -- report
 ```
+
+To report on a specific run, pass its run ID after `report`.
 
 Check shift status:
 ```bash
-npm run status
+npm start -- status
 ```
 
 ## Reviewer Exam
@@ -133,13 +147,19 @@ Only the issue, original code and proposed fix are sent to the reviewer; verdict
 
 The exam needs only `OMEGA_API_KEY`, `OMEGA_MODEL_ENDPOINT`, `REVIEWER_MODEL`, `FIXER_MODEL_MAKER` and `REVIEWER_MODEL_MAKER`; SonarQube and GitHub credentials are not required. This command calls a model, so it is not part of `npm test`.
 
+## Measured results
+
+- **Reviewer exam:** Four runs against the live reviewer model covered 17 cases each: 11 bad fixes and 6 good fixes. All 11 bad fixes were caught in every run. Good fixes wrongly rejected were **0, 0, 0, and 1 of 6**, respectively. There were no unreadable answers. This is a small set.
+- **Pull-the-plug test:** The full test passed at **33 of 33 kill points in 168 seconds** on a fresh clone. It uses simulated GitHub and SonarQube services, not live services.
+- **No overnight run against live GitHub and SonarQube has happened yet.**
+
 ## Pull-The-Plug Test
 
-Run the complete SIGKILL resilience suite against fake GitHub, SonarQube and Tirion servers and real git repositories:
+Run the complete SIGKILL resilience suite against simulated GitHub, SonarQube, and Tirion services and real git repositories:
 ```bash
 npm run chaos
 ```
-It creates `runs/` when necessary, so it works from a fresh clone. The command prints one line per kill point, the elapsed time, and the final kill-point count. A measured full run on the build machine took **169 seconds (about 3 minutes)** and exercised 33 kill points.
+It creates `runs/` when necessary, so it works from a fresh clone. The command prints one line per kill point, the elapsed time, and the final kill-point count.
 
 For a quicker check, run:
 ```bash
