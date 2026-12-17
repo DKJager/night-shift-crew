@@ -9,6 +9,7 @@ const mockEnv = {
   GITHUB_TOKEN: 'github-token',
   GITHUB_OWNER: 'test-owner',
   GITHUB_REPO: 'test-repo',
+  BASE_BRANCH: 'master',
   OMEGA_API_KEY: 'omega-key',
   OMEGA_MODEL_ENDPOINT: 'https://api.openai.com/v1',
   SCOUT_MODEL: 'scout-model',
@@ -38,6 +39,7 @@ test('loadConfig should load and validate configuration', () => {
     equal(config.githubToken, 'github-token');
     equal(config.githubOwner, 'test-owner');
     equal(config.githubRepo, 'test-repo');
+    equal(config.baseBranch, 'master');
     equal(config.omegaApiKey, 'omega-key');
     equal(config.omegaModelEndpoint, 'https://api.openai.com/v1');
     equal(config.scoutModel, 'scout-model');
@@ -64,6 +66,15 @@ test('loadConfig requires every model name and independent makers', () => {
   throws(() => loadConfig(), /must be different/);
   process.env = { ...originalEnv, ...mockEnv, PREPARE_COMMAND: 'npm ci', PREPARE_TIMEOUT_MS: '1234' };
   deepEqual([loadConfig().prepareCommand, loadConfig().prepareTimeoutMs], ['npm ci', 1234]);
+  process.env = originalEnv;
+});
+
+test('BASE_BRANCH is required and preserved without a main fallback', () => {
+  process.env = { ...originalEnv, ...mockEnv };
+  delete process.env.BASE_BRANCH;
+  throws(() => loadConfig(), /BASE_BRANCH is required/);
+  process.env = { ...originalEnv, ...mockEnv, BASE_BRANCH: 'release/current' };
+  equal(loadConfig().baseBranch, 'release/current');
   process.env = originalEnv;
 });
 

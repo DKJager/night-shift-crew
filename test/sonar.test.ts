@@ -11,6 +11,7 @@ process.env.SONAR_TOKEN = 'test-token';
 process.env.GITHUB_TOKEN = 'github-token';
 process.env.GITHUB_OWNER = 'test-owner';
 process.env.GITHUB_REPO = 'test-repo';
+process.env.BASE_BRANCH = 'master';
 process.env.OMEGA_API_KEY = 'omega-key';
 process.env.OMEGA_MODEL_ENDPOINT = 'https://api.openai.com/v1';
 process.env.MAX_HOURS = '8';

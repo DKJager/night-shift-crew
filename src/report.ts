@@ -12,7 +12,7 @@ export interface TokenUsage {
 /** The only input to reporting: facts already recorded by the crew. */
 export interface LedgerEntry {
   timestamp: string;
-  kind: 'shift' | 'job' | 'crash' | 'resume' | 'gate' | 'review' | 'tokens' | 'nightly' | 'quality_budget' | 'effect';
+  kind: 'shift' | 'job' | 'crash' | 'resume' | 'gate' | 'review' | 'tokens' | 'nightly' | 'quality_budget' | 'base_branch' | 'effect';
   outcome: string;
   issueKey?: string;
   reason?: string;
@@ -38,6 +38,7 @@ export interface MorningReportData {
   needsYou: Array<{ issue: string; reason: string }>;
   nightlyPullRequest: { branch: string; number: string; url: string } | null;
   qualityBudget: string;
+  baseBranchStatus: string;
 }
 
 const eventKeys: Record<LedgerEntry['kind'], ReadonlySet<string>> = {
@@ -50,6 +51,7 @@ const eventKeys: Record<LedgerEntry['kind'], ReadonlySet<string>> = {
   tokens: new Set(['timestamp', 'kind', 'outcome', 'issueKey', 'tokens']),
   nightly: new Set(['timestamp', 'kind', 'outcome', 'reason', 'prNumber', 'prUrl', 'branch']),
   quality_budget: new Set(['timestamp', 'kind', 'outcome', 'reason']),
+  base_branch: new Set(['timestamp', 'kind', 'outcome', 'reason', 'branch']),
   effect: new Set(['timestamp', 'kind', 'outcome', 'reason']),
 };
 
@@ -129,7 +131,15 @@ function latestNightly(entries: readonly LedgerEntry[]): Array<{ issue: string; 
   const pr = latestNightlyPr(entries);
   if (pr === null) return [];
   const budget = [...entries].reverse().find((entry) => entry.kind === 'quality_budget' && entry.outcome === 'stopped');
-  return [{ issue: `Nightly PR #${pr.number}: ${pr.url}`, reason: `Human sign-off required before ${pr.branch} can merge to main.${budget === undefined ? '' : ` ${budget.reason ?? ''}`}` }];
+  const moved = [...entries].reverse().find((entry) => entry.kind === 'base_branch' && entry.outcome === 'moved');
+  return [{ issue: `Nightly PR #${pr.number}: ${pr.url}`, reason: `Human sign-off required before ${pr.branch} can merge to its configured base branch.${budget === undefined ? '' : ` ${budget.reason ?? ''}`}${moved === undefined ? '' : ` ${moved.reason ?? ''}`}` }];
+}
+
+function baseBranchStatus(entries: readonly LedgerEntry[]): string {
+  const observations = entries.filter((entry) => entry.kind === 'base_branch');
+  const moved = [...observations].reverse().find((entry) => entry.outcome === 'moved');
+  if (moved !== undefined) return `MOVED: ${moved.reason ?? 'The configured base branch moved during the shift.'}`;
+  return observations.at(-1)?.reason ?? 'No base-branch observation recorded.';
 }
 
 function elapsed(start: number, end: number): string {
@@ -193,6 +203,7 @@ export function ledgerReport(entries: readonly LedgerEntry[], now?: Date): Morni
     needsYou: [...latestNightly(entries), ...needsYou],
     nightlyPullRequest: latestNightlyPr(entries),
     qualityBudget: latestBudget(entries),
+    baseBranchStatus: baseBranchStatus(entries),
   };
 }
 
@@ -208,7 +219,7 @@ function list(items: readonly string[]): string {
 function details(data: MorningReportData): Record<string, string> {
   return {
     needsYou: list(data.needsYou.map((entry) => `**${entry.issue}**: ${entry.reason}`)),
-    nightly: `- Nightly pull request: ${data.nightlyPullRequest === null ? 'Not recorded.' : `${data.nightlyPullRequest.branch} #${data.nightlyPullRequest.number} ${data.nightlyPullRequest.url}`}\n- Human sign-off: required before merge to main.\n- Quality budget: ${data.qualityBudget}\n`,
+    nightly: `- Nightly pull request: ${data.nightlyPullRequest === null ? 'Not recorded.' : `${data.nightlyPullRequest.branch} #${data.nightlyPullRequest.number} ${data.nightlyPullRequest.url}`}\n- Human sign-off: required before merge to the configured base branch.\n- Base branch: ${data.baseBranchStatus}\n- Quality budget: ${data.qualityBudget}\n`,
     shift: `- ${data.shiftTimes}\n- Hours worked: ${data.hoursWorked}\n`,
     crashes: list(data.crashes.map((entry) => `${entry.time}: ${entry.location}`)),
     jobs: `- Tried: ${data.jobs.tried}\n- Merged: ${data.jobs.merged}\n- Left open: ${data.jobs.open}\n- Dropped: ${data.jobs.dropped}\n- Issues closed: ${data.issuesClosed}\n- Quality gate: ${data.qualityGateStatus}\n${list(data.settlements.map((entry) => `**${entry.issue}** ${entry.outcome}: ${entry.reason}`))}`,

@@ -17,6 +17,7 @@ process.env.SONAR_TOKEN = 'test-token';
 process.env.GITHUB_TOKEN = 'github-token';
 process.env.GITHUB_OWNER = 'test-owner';
 process.env.GITHUB_REPO = 'test-repo';
+process.env.BASE_BRANCH = 'master';
 process.env.OMEGA_API_KEY = 'omega-key';
 process.env.OMEGA_MODEL_ENDPOINT = 'https://api.openai.com/v1';
 process.env.MAX_HOURS = '8';
@@ -110,7 +111,7 @@ test('openPullRequest should create a new pull request', async () => {
     const body = JSON.parse(options.body);
     equal(body.title, 'Fix issue');
     equal(body.head, 'fix-branch');
-    equal(body.base, 'main');
+    equal(body.base, 'master');
     
     return {
       ok: true,
@@ -120,7 +121,7 @@ test('openPullRequest should create a new pull request', async () => {
   
   setFetchImplementation(mockFetch as any);
   
-  const prNumber = await openPullRequest('fix-branch', 'Fix issue', 'This fixes the issue');
+  const prNumber = await openPullRequest('fix-branch', 'Fix issue', 'This fixes the issue', 30000, 'master');
   equal(prNumber, '456');
 });
 

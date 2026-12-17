@@ -80,3 +80,11 @@ Before starting each job, read the nightly pull request's gate conditions. If an
 
 ## Pull-the-plug proof
 `npm run chaos` runs the job workflow against fake GitHub, SonarQube and Tirion servers and a real git repository, kills the process with SIGKILL at each step boundary and between each outside effect and its checkpoint, restarts it, and fails if any effect happened twice or any job was lost. Print one line per kill point.
+
+# Amendments, December 17, second set
+
+1. BASE_BRANCH is a required setting. No code may assume `main`. The nightly branch starts from it and the final pull request targets it. Test with a repository whose default branch is `master`.
+2. A diff that adds or changes a binary file is refused (numstat shows `-`). Today it counts as zero lines. Add a real-git test.
+3. If the final pull request's base branch moved during the shift, say so in the report. Never rebase or force-push.
+4. Reviewer exam: `npm run exam` sends the cases in test/fixtures/reviewer-cases.md (good fixes and subtly wrong fixes) to the configured reviewer and prints how many bad fixes it caught and how many good ones it rejected, with the model id and date. The result is written to docs/reviewer-exam.json exactly as measured. The exam is not part of `npm test` because it calls a model. A case that cannot be parsed is an error, never a pass.
+5. The exam must hide the answers: strip the verdict line and everything after it before a case is sent to the reviewer, and send the cases in a shuffled order with a recorded seed. Test that the text sent contains no verdict.

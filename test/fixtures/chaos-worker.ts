@@ -192,7 +192,7 @@ async function sonarServer(): Promise<{ server: Server; url: string }> {
 async function configure(setup: Setup, bin: string): Promise<void> {
   const config: Config = {
     sonarHost: setup.sonarUrl, sonarToken: 'chaos-sonar', githubToken: 'chaos-github', githubApiUrl: setup.githubUrl,
-    githubOwner: 'owner', githubRepo: 'repository', omegaApiKey: 'chaos-model', omegaModelEndpoint: setup.modelUrl,
+    githubOwner: 'owner', githubRepo: 'repository', baseBranch: 'master', omegaApiKey: 'chaos-model', omegaModelEndpoint: setup.modelUrl,
     scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
     fixerModelMaker: 'Maker A', reviewerModelMaker: 'Maker B', prepareTimeoutMs: 5_000,
     maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 20,

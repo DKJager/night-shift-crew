@@ -23,16 +23,16 @@
         <div class='clearfix'>
             
             <div class='fl pad1y space-right2'>
-                <span class="strong">95.87% </span>
+                <span class="strong">95.88% </span>
                 <span class="quiet">Statements</span>
-                <span class='fraction'>791/825</span>
+                <span class='fraction'>792/826</span>
             </div>
         
             
             <div class='fl pad1y space-right2'>
-                <span class="strong">81.91% </span>
+                <span class="strong">81.62% </span>
                 <span class="quiet">Branches</span>
-                <span class='fraction'>231/282</span>
+                <span class='fraction'>231/283</span>
             </div>
         
             
@@ -44,9 +44,9 @@
         
             
             <div class='fl pad1y space-right2'>
-                <span class="strong">95.87% </span>
+                <span class="strong">95.88% </span>
                 <span class="quiet">Lines</span>
-                <span class='fraction'>791/825</span>
+                <span class='fraction'>792/826</span>
             </div>
         
             
@@ -888,7 +888,8 @@
 <a name='L823'></a><a href='#L823'>823</a>
 <a name='L824'></a><a href='#L824'>824</a>
 <a name='L825'></a><a href='#L825'>825</a>
-<a name='L826'></a><a href='#L826'>826</a></td><td class="line-coverage quiet"><span class="cline-any cline-yes">1x</span>
+<a name='L826'></a><a href='#L826'>826</a>
+<a name='L827'></a><a href='#L827'>827</a></td><td class="line-coverage quiet"><span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
 <span class="cline-any cline-yes">1x</span>
@@ -1270,6 +1271,7 @@
 <span class="cline-any cline-no">&nbsp;</span>
 <span class="cline-any cline-yes">10x</span>
 <span class="cline-any cline-yes">10x</span>
+<span class="cline-any cline-yes">6x</span>
 <span class="cline-any cline-yes">6x</span>
 <span class="cline-any cline-yes">10x</span>
 <span class="cline-any cline-yes">10x</span>
@@ -1743,7 +1745,7 @@ import { logEvent } from './nightlog.js';
 import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.js';
 import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
-import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists } from './git.js';
+import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
 import { findPullRequest, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
 import { getQualityGateDetails, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
@@ -1800,14 +1802,14 @@ export interface JobDependencies {
   readonly runTirion: (promptFile: string, timeoutMs: number, cwd: string) =&gt; Promise&lt;TirionResult&gt;;
   readonly runPrepareCommand: (command: string, timeoutMs: number, cwd: string) =&gt; Promise&lt;boolean&gt;;
   readonly runTests: (timeoutMs: number, cwd: string) =&gt; Promise&lt;boolean&gt;;
-  readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) =&gt; Promise&lt;{ withinLimits: boolean; files: number; lines: number }&gt;;
+  readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) =&gt; Promise&lt;DiffStats &amp; { withinLimits: boolean }&gt;;
   readonly checkChangedFiles: (timeoutMs: number, cwd: string) =&gt; Promise&lt;boolean&gt;;
   readonly addWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) =&gt; Promise&lt;void&gt;;
-  readonly createWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string, baseBranch: string) =&gt; Promise&lt;void&gt;;
+  readonly createWorktree: (branch: string, cwd: string, baseBranch: string, timeoutMs: number, repositoryDir: string) =&gt; Promise&lt;void&gt;;
   readonly worktreeExists: (cwd: string, timeoutMs: number, repositoryDir: string) =&gt; Promise&lt;boolean&gt;;
   readonly removeWorktree: (cwd: string, timeoutMs: number, repositoryDir: string) =&gt; Promise&lt;void&gt;;
   readonly pruneWorktrees: (timeoutMs: number, repositoryDir: string) =&gt; Promise&lt;void&gt;;
-  readonly getDiffStats: (timeoutMs: number, cwd: string) =&gt; Promise&lt;{ files: number; lines: number }&gt;;
+  readonly getDiffStats: (timeoutMs: number, cwd: string) =&gt; Promise&lt;DiffStats&gt;;
   readonly getDiff: (timeoutMs: number, cwd: string) =&gt; Promise&lt;string&gt;;
   readonly branchExistsOnOrigin: (branch: string, timeoutMs: number, repositoryDir: string) =&gt; Promise&lt;boolean&gt;;
   readonly getCommitSha?: (timeoutMs: number, cwd: string) =&gt; Promise&lt;string&gt;;
@@ -2006,7 +2008,7 @@ async function prepareWorktree(deps: JobDependencies, input: JobInput): Promise&
 <span class="branch-0 cbranch-no" title="branch not covered" >  } catch (error) {</span>
 <span class="cstat-no" title="statement not covered" >    if (await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) return;</span>
 <span class="cstat-no" title="statement not covered" >    await removeLeftoverWorktree(deps, input);</span>
-<span class="cstat-no" title="statement not covered" >    await deps.createWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir, `origin/${deps.baseBranch}`);</span>
+<span class="cstat-no" title="statement not covered" >    await deps.createWorktree(branch, deps.worktreeDir, `origin/${deps.baseBranch}`, deps.timeoutMs, deps.repositoryDir);</span>
 <span class="cstat-no" title="statement not covered" >    await logEvent(input.runId, input.issueKey, 'pick', `Created new branch after add failed: ${errorText(error)}`);</span>
 <span class="cstat-no" title="statement not covered" >  }</span>
 }
@@ -2095,6 +2097,7 @@ async function checkChange(config: Config, deps: JobDependencies): Promise&lt;Ch
 <span class="cstat-no" title="statement not covered" >  }</span>
   if (!prepared) <span class="branch-0 cbranch-no" title="branch not covered" >reason = 'Worktree preparation command failed.';</span>
   else if (!testsPassed) reason = 'Target tests failed.';
+  else if (diff.binaryFiles !== undefined) <span class="branch-0 cbranch-no" title="branch not covered" >reason = `Binary file changes are not allowed: ${diff.binaryFiles.join(', ')}.`;</span>
   else if (!diff.withinLimits) <span class="branch-0 cbranch-no" title="branch not covered" >reason = `Diff exceeds limits: ${diff.files} files, ${diff.lines} changed lines.`;</span>
   const diffText = await deps.getDiff(deps.timeoutMs, deps.worktreeDir);
   return { passed: testsPassed &amp;&amp; diff.withinLimits &amp;&amp; allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText };
@@ -2545,7 +2548,7 @@ async function refreshEvidencePr(
             <div class='footer quiet pad2 space-top1 center small'>
                 Code coverage generated by
                 <a href="https://istanbul.js.org/" target="_blank" rel="noopener noreferrer">istanbul</a>
-                at 2026-12-17T19:44:27.749Z
+                at 2026-12-17T19:55:04.920Z
             </div>
         <script src="prettify.js"></script>
         <script>

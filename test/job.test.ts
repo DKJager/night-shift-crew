@@ -13,7 +13,7 @@ import {
 
 const config: Config = {
   sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token',
-  githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
+  githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo', baseBranch: 'master',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
   fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', prepareTimeoutMs: 5000,

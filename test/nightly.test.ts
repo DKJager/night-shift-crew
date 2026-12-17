@@ -1,13 +1,17 @@
 import { deepEqual, equal, ok } from 'node:assert';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFile as execFileCallback } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Nightly, type NightlyDependencies } from '../src/nightly.js';
-import type { LedgerEntry } from '../src/report.js';
+import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from '../src/git.js';
+import { generateHtmlReport, generateMarkdownReport, type LedgerEntry } from '../src/report.js';
 
-const config = { githubRepo: 'repo', githubOwner: 'owner' } as Config;
+const execFile = promisify(execFileCallback);
+const config = { githubRepo: 'repo', githubOwner: 'owner', baseBranch: 'master' } as Config;
 
 async function harness(overrides: Partial<NightlyDependencies> = {}) {
   const directory = await mkdtemp(path.join(tmpdir(), 'crew-nightly-'));
@@ -19,6 +23,7 @@ async function harness(overrides: Partial<NightlyDependencies> = {}) {
     localBranchExists: async (...args) => { record('localBranchExists', args); return false; },
     createBranch: async (...args) => { record('createBranch', args); },
     branchExistsOnOrigin: async (...args) => { record('branchExistsOnOrigin', args); return false; },
+    remoteBranchSha: async (...args) => { record('remoteBranchSha', args); return '0123456789abcdef0123456789abcdef01234567'; },
     push: async (...args) => { record('push', args); },
     findPullRequest: async (...args) => { record('findPullRequest', args); return null; },
     openPullRequest: async (...args) => { record('openPullRequest', args); return '41'; },
@@ -33,16 +38,16 @@ async function harness(overrides: Partial<NightlyDependencies> = {}) {
   return { directory, nightly, calls, entries, dependencies };
 }
 
-test('nightly branch comes from main and the one human-sign-off PR targets main', async (context) => {
+test('nightly branch comes from BASE_BRANCH and the one human-sign-off PR targets it', async (context) => {
   const { directory, nightly, calls } = await harness();
   context.after(() => rm(directory, { recursive: true, force: true }));
   await nightly.prepare();
-  deepEqual(calls.find((call) => call.name === 'createBranch')?.args, ['night/2026-04-02', 'main', 30000, '/repo']);
+  deepEqual(calls.find((call) => call.name === 'createBranch')?.args, ['night/2026-04-02', 'master', 30000, '/repo']);
   await nightly.accepted('S1');
   await nightly.publish();
   const opened = calls.find((call) => call.name === 'openPullRequest');
   equal(opened?.args[0], 'night/2026-04-02');
-  equal(opened?.args[4], 'main');
+  equal(opened?.args[4], 'master');
   ok(String(opened?.args[2]).includes('Human sign-off required'));
   ok(String(opened?.args[2]).includes('S1'));
   await nightly.accepted('S1');
@@ -92,6 +97,68 @@ test('an existing PR is adopted before its gate is checked and an empty shift op
   context.after(() => rm(empty.directory, { recursive: true, force: true }));
   await empty.nightly.publish();
   equal(empty.calls.some((call) => call.name === 'openPullRequest'), false);
+});
+
+test('REAL git on master: base movement is recorded and reported without rebasing or force-pushing', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-master-'));
+  const repositoryDir = path.join(directory, 'repository');
+  const remoteDir = path.join(directory, 'remote.git');
+  const runDirectory = path.join(directory, 'run');
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  await mkdir(repositoryDir, { recursive: true });
+  await execFile('git', ['init', '--quiet', '--initial-branch=master'], { cwd: repositoryDir });
+  await execFile('git', ['config', 'user.email', 'test@example.invalid'], { cwd: repositoryDir });
+  await execFile('git', ['config', 'user.name', 'Test'], { cwd: repositoryDir });
+  await writeFile(path.join(repositoryDir, 'README.md'), 'initial\n');
+  await execFile('git', ['add', 'README.md'], { cwd: repositoryDir });
+  await execFile('git', ['commit', '--quiet', '-m', 'initial'], { cwd: repositoryDir });
+  // A shared bare clone is a real Git remote even on hosts that reject receive-pack's
+  // cross-directory hard-link migration. No production Git behavior is replaced.
+  await execFile('git', ['clone', '--quiet', '--shared', '--bare', repositoryDir, remoteDir]);
+  await execFile('git', ['remote', 'add', 'origin', remoteDir], { cwd: repositoryDir });
+  await execFile('git', ['push', '--quiet', '-u', 'origin', 'master'], { cwd: repositoryDir });
+
+  const entries: Array<Omit<LedgerEntry, 'timestamp'>> = [];
+  const opened: unknown[][] = [];
+  const nightly = new Nightly(config, {
+    repositoryDir,
+    localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha, push,
+    findPullRequest: async () => null,
+    openPullRequest: async (...args) => { opened.push(args); return '44'; },
+    updatePullRequest: async () => {},
+    getQualityGate: async () => ({ status: 'OK', conditions: [], readAt: '2026-04-02T00:00:00.000Z' }),
+    record: async (entry) => { entries.push(entry); },
+    log: async () => {},
+    now: () => new Date('2026-04-02T23:00:00.000Z'),
+  }, runDirectory);
+  await nightly.prepare();
+  equal(nightly.snapshot.branch, 'night/2026-04-02');
+  const initialSha = nightly.snapshot.baseBranchSha;
+  ok(initialSha);
+  equal((await execFile('git', ['rev-parse', 'night/2026-04-02'], { cwd: remoteDir })).stdout.trim(), initialSha);
+  await writeFile(path.join(repositoryDir, 'README.md'), 'base moved\n');
+  await execFile('git', ['add', 'README.md'], { cwd: repositoryDir });
+  await execFile('git', ['commit', '--quiet', '-m', 'advance master'], { cwd: repositoryDir });
+  await execFile('git', ['push', '--quiet', 'origin', 'master'], { cwd: repositoryDir });
+  const movedSha = (await execFile('git', ['rev-parse', 'master'], { cwd: repositoryDir })).stdout.trim();
+  await nightly.accepted('S1');
+  await nightly.publish();
+  equal(opened[0]?.[4], 'master');
+  ok(nightly.snapshot.baseBranchMovement?.includes(`${initialSha} to ${movedSha}`));
+  ok(nightly.snapshot.baseBranchMovement?.includes('No rebase or force-push was performed.'));
+  equal((await execFile('git', ['ls-remote', 'origin', 'refs/heads/master'], { cwd: repositoryDir })).stdout.startsWith(movedSha), true);
+  equal((await execFile('git', ['rev-parse', 'night/2026-04-02'], { cwd: repositoryDir })).stdout.trim(), initialSha);
+  const reportEntries: LedgerEntry[] = [
+    { kind: 'shift', outcome: 'started', timestamp: '2026-04-02T22:00:00.000Z' },
+    ...entries.map((entry) => ({ ...entry, timestamp: '2026-04-02T23:00:00.000Z' })),
+    { kind: 'shift', outcome: 'finished', timestamp: '2026-04-03T00:00:00.000Z' },
+  ];
+  const markdown = await generateMarkdownReport(reportEntries);
+  const html = await generateHtmlReport(reportEntries);
+  for (const report of [markdown, html]) {
+    ok(report.includes(`Base branch master moved during the shift: ${initialSha} to ${movedSha}`));
+    ok(report.includes('No rebase or force-push was performed.'));
+  }
 });
 
 test('quality budget stops on any non-OK nightly gate condition before another job', async (context) => {

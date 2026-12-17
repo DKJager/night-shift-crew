@@ -1,6 +1,6 @@
 # Night Shift Crew
 
-Omega agents that pay down SonarQube tech debt overnight. Tirion writes every fix. Nothing merges to main until the quality gate passes and a reviewer approves.
+Omega agents that pay down SonarQube tech debt overnight. Tirion writes every fix. Nothing merges to the configured base branch until the quality gate passes and a reviewer approves.
 
 ## What It Does
 
@@ -17,7 +17,7 @@ Every code change is produced by Tirion in its own git worktree. The crew create
 3. The SonarQube quality gate for that pull request is OK
 4. An independent reviewer (using a different model maker than the fixer) approves the change
 
-After every 3-5 accepted fixes, the crew opens or updates ONE pull request from the nightly branch to main, which requires human sign-off. Everything else that cannot be merged to the nightly branch is left as an open pull request or dropped, and is listed in the morning report under "Needs you".
+After every 3-5 accepted fixes, the crew opens or updates ONE pull request from the nightly branch to `BASE_BRANCH`, which requires human sign-off. Everything else that cannot be merged to the nightly branch is left as an open pull request or dropped, and is listed in the morning report under "Needs you". The report records whether the base branch moved during the shift; the crew never rebases or force-pushes it.
 
 ## How the Tools Work Together
 
@@ -45,7 +45,7 @@ Every step is checkpointed to disk, and outside effects are idempotent and recor
 - Fixer and reviewer must use models from different makers (e.g., OpenAI vs Anthropic)
 - Every code change is made by Tirion, never by agents directly
 - Tests must pass in the target repository
-- Changes are limited in size (files and lines changed)
+- Changes are limited in size (files and lines changed); binary file changes are refused
 - Quality gates must pass before merging
 - Independent review is mandatory
 
@@ -62,6 +62,8 @@ SONAR_TOKEN=your_sonarqube_token
 GITHUB_TOKEN=your_github_token
 GITHUB_OWNER=your_github_owner
 GITHUB_REPO=your_github_repo
+# Required: nightly branch base and final pull request target (no default).
+BASE_BRANCH=master
 
 # Omega settings
 OMEGA_API_KEY=your_omega_api_key
@@ -138,6 +140,7 @@ Each morning, the Reporter generates a factual summary including:
 - Issues closed
 - Quality gate status
 - Model token usage
+- Whether the final pull request's base branch moved during the shift
 - Disagreements between fixer and reviewer
 - "Needs you" items requiring human attention
 

@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { appendJsonlLine, readJsonFile, writeJsonFile } from './store.js';
 import { logEvent } from './nightlog.js';
-import { branchExistsOnOrigin, createBranch, localBranchExists, push } from './git.js';
+import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from './git.js';
 import { findPullRequest, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
 import { getQualityGateDetails, type QualityGateDetails } from './sonar.js';
 import type { Config } from './config.js';
@@ -15,6 +15,8 @@ export interface NightlyState {
   publishedAcceptedFixes: number;
   acceptedIssueKeys: string[];
   budgetStopReason: string | null;
+  baseBranchSha: string | null;
+  baseBranchMovement: string | null;
 }
 
 export interface NightlyDependencies {
@@ -22,6 +24,7 @@ export interface NightlyDependencies {
   localBranchExists: typeof localBranchExists;
   createBranch: typeof createBranch;
   branchExistsOnOrigin: typeof branchExistsOnOrigin;
+  remoteBranchSha: typeof remoteBranchSha;
   push: typeof push;
   findPullRequest: (branch: string, timeoutMs: number) => Promise<PullRequest | null>;
   openPullRequest: (branch: string, title: string, body: string, timeoutMs: number, base: string) => Promise<string>;
@@ -37,7 +40,7 @@ export function nightlyBranch(date: Date): string {
 }
 
 export function initialNightlyState(branch: string): NightlyState {
-  return { branch, prNumber: null, prUrl: null, acceptedFixes: 0, publishedAcceptedFixes: 0, acceptedIssueKeys: [], budgetStopReason: null };
+  return { branch, prNumber: null, prUrl: null, acceptedFixes: 0, publishedAcceptedFixes: 0, acceptedIssueKeys: [], budgetStopReason: null, baseBranchSha: null, baseBranchMovement: null };
 }
 
 export function defaultNightlyDependencies(config: Config, runId: string, options: { runsDir: string; now?: () => Date; repositoryDir?: string }): NightlyDependencies {
@@ -46,7 +49,7 @@ export function defaultNightlyDependencies(config: Config, runId: string, option
   const ledgerPath = path.join(options.runsDir, runId, 'ledger.jsonl');
   const now = options.now ?? (() => new Date());
   return {
-    repositoryDir: options.repositoryDir ?? process.cwd(), localBranchExists, createBranch, branchExistsOnOrigin, push,
+    repositoryDir: options.repositoryDir ?? process.cwd(), localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha, push,
     findPullRequest: (branch, timeout) => findPullRequest(branch, timeout, github),
     openPullRequest: (branch, title, body, timeout, base) => openPullRequest(branch, title, body, timeout, base, github),
     updatePullRequest: (number, title, body, timeout) => updatePullRequest(number, title, body, timeout, github),
@@ -85,8 +88,29 @@ export class Nightly {
 
   get snapshot(): Readonly<NightlyState> { return this.state; }
 
+  private async observeBaseBranch(): Promise<void> {
+    const sha = await this.deps.remoteBranchSha(this.config.baseBranch, 30_000, this.deps.repositoryDir);
+    if (this.state.baseBranchSha === null) {
+      this.state.baseBranchSha = sha;
+      await this.deps.record({ kind: 'base_branch', outcome: 'baseline', branch: this.config.baseBranch, reason: `${this.config.baseBranch} started at ${sha}.` });
+      await this.save();
+      return;
+    }
+    if (this.state.baseBranchSha === sha) {
+      await this.deps.record({ kind: 'base_branch', outcome: 'unchanged', branch: this.config.baseBranch, reason: `${this.config.baseBranch} remained at ${sha}; it did not move during the shift.` });
+      return;
+    }
+    const movement = `Base branch ${this.config.baseBranch} moved during the shift: ${this.state.baseBranchSha} to ${sha}. No rebase or force-push was performed.`;
+    if (this.state.baseBranchMovement === movement) return;
+    this.state.baseBranchMovement = movement;
+    await this.deps.record({ kind: 'base_branch', outcome: 'moved', branch: this.config.baseBranch, reason: movement });
+    await this.deps.log(null, 'nightly', movement);
+    await this.save();
+  }
+
   prepare(): Promise<void> {
     return this.serialized(async () => {
+      await this.observeBaseBranch();
       const existing = await this.deps.findPullRequest(this.branch, 30_000);
       if (isClosed(existing)) {
         await this.stop('The nightly pull request is already closed or merged. No new jobs will start.');
@@ -100,12 +124,12 @@ export class Nightly {
       await this.deps.record({ kind: 'effect', outcome: 'intent', reason: `nightly-branch:${this.branch}` });
       if (!await this.deps.branchExistsOnOrigin(this.branch, 30_000, this.deps.repositoryDir)) {
         if (!await this.deps.localBranchExists(this.branch, 30_000, this.deps.repositoryDir)) {
-          await this.deps.createBranch(this.branch, 'main', 30_000, this.deps.repositoryDir);
+          await this.deps.createBranch(this.branch, this.config.baseBranch, 30_000, this.deps.repositoryDir);
         }
         await this.deps.push(this.branch, 60_000, this.deps.repositoryDir);
       }
       await this.deps.record({ kind: 'effect', outcome: 'done', reason: `nightly-branch:${this.branch}` });
-      await this.deps.log(null, 'nightly', `Using ${this.branch}; main requires human sign-off.`);
+      await this.deps.log(null, 'nightly', `Using ${this.branch}; ${this.config.baseBranch} requires human sign-off.`);
     });
   }
 
@@ -165,6 +189,7 @@ export class Nightly {
       await this.deps.log(null, 'nightly', 'No accepted fixes; no empty nightly pull request was opened.');
       return;
     }
+    await this.observeBaseBranch();
     let existing = await this.deps.findPullRequest(this.branch, 30_000);
     if (isClosed(existing)) {
       await this.stop('The nightly pull request is closed or merged; a person must create the next nightly shift.');
@@ -176,9 +201,9 @@ export class Nightly {
     }
     await this.deps.record({ kind: 'effect', outcome: 'intent', reason: `nightly-pull-request:${this.branch}` });
     if (existing !== null && this.state.prNumber !== null) {
-      if (existing.body !== nightlyBody(this.state)) await this.deps.updatePullRequest(this.state.prNumber, nightlyTitle(this.branch), nightlyBody(this.state), 30_000);
+      if (existing.body !== nightlyBody(this.state, this.config.baseBranch)) await this.deps.updatePullRequest(this.state.prNumber, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000);
     } else {
-      const number = await this.deps.openPullRequest(this.branch, nightlyTitle(this.branch), nightlyBody(this.state), 30_000, 'main');
+      const number = await this.deps.openPullRequest(this.branch, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000, this.config.baseBranch);
       this.state.prNumber = number;
       this.state.prUrl = `https://github.com/${this.config.githubOwner}/${this.config.githubRepo}/pull/${number}`;
     }
@@ -186,7 +211,7 @@ export class Nightly {
     await this.deps.record({ kind: 'effect', outcome: 'done', reason: `nightly-pull-request:${this.branch}` });
     this.state.publishedAcceptedFixes = this.state.acceptedFixes;
     await this.save();
-    await this.deps.record({ kind: 'nightly', outcome: 'published', prNumber: this.state.prNumber ?? undefined, prUrl: this.state.prUrl ?? undefined, branch: this.branch, reason: 'Human sign-off required before merge to main.' });
+    await this.deps.record({ kind: 'nightly', outcome: 'published', prNumber: this.state.prNumber ?? undefined, prUrl: this.state.prUrl ?? undefined, branch: this.branch, reason: `Human sign-off required before merge to ${this.config.baseBranch}.` });
     await this.deps.log(null, 'nightly', `PR #${this.state.prNumber ?? 'unknown'} awaits human sign-off.`);
   }
 }
@@ -199,11 +224,13 @@ function nightlyTitle(branch: string): string {
   return `Night shift ${branch.slice(6)}: human sign-off required`;
 }
 
-export function nightlyBody(state: NightlyState): string {
+export function nightlyBody(state: NightlyState, baseBranch: string): string {
   return [
     '## Human sign-off required',
-    'This is the only pull request from the nightly branch to main. The crew must not merge it.',
+    `This is the only pull request from the nightly branch to ${baseBranch}. The crew must not merge it.`,
     `- Branch: ${state.branch}`,
+    `- Base branch: ${baseBranch}`,
+    state.baseBranchMovement ?? `- Base branch movement: none observed from ${state.baseBranchSha ?? 'an unrecorded starting SHA'}.`,
     `- Accepted fixes: ${state.acceptedFixes}`,
     `- Accepted issues: ${state.acceptedIssueKeys.join(', ') || 'None'}`,
     '- Each included fix passed tests, diff limits, its SonarQube gate and independent review.',

@@ -61,7 +61,7 @@ export async function openPullRequest(
   title: string,
   body: string,
   timeoutMs: number = 30000,
-  baseBranch: string = 'main',
+  baseBranch: string,
   supplied?: GitHubConfig
 ): Promise<string> {
   const { githubOwner, githubRepo, githubToken } = supplied ?? loadConfig();

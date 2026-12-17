@@ -102,6 +102,6 @@ export function evidenceSummary(bundle: EvidenceBundle): string {
     `- SonarQube gate: ${value(bundle.qualityGate.status)}; read at ${value(bundle.qualityGate.readAt)}`,
     `- Reviewer: ${bundle.reviewer.model} (${bundle.reviewer.maker}); ${value(bundle.reviewer.decision)}; ${value(bundle.reviewer.reason)}`,
     `- Checkpoints: ${Object.entries(bundle.checkpoints).map(([step, time]) => `${step} ${time}`).join(', ') || 'None recorded'}`,
-    'A person must sign off the nightly pull request before it reaches main.',
+    'A person must sign off the nightly pull request before it reaches the configured base branch.',
   ].join('\n');
 }

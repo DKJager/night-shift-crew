@@ -69,6 +69,27 @@ test('REAL git: an untracked 500-line file exceeds the line limit', async (conte
   deepEqual(result, { withinLimits: false, files: 1, lines: 500 });
 });
 
+test('REAL git: an added binary file is refused even within file and line limits', async (context) => {
+  const directory = await repository(context);
+  await writeFile(path.join(directory, 'image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]));
+  const result = await checkDiffLimits(100, 100_000, 10000, directory);
+  equal(result.withinLimits, false);
+  equal(result.files, 1);
+  equal(result.lines, 0);
+  deepEqual(result.binaryFiles, ['image.png']);
+});
+
+test('REAL git: a changed binary file is refused even within file and line limits', async (context) => {
+  const directory = await repository(context);
+  await writeFile(path.join(directory, 'image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
+  await realExecFile('git', ['add', 'image.png'], { cwd: directory });
+  await realExecFile('git', ['commit', '--quiet', '-m', 'add image'], { cwd: directory });
+  await writeFile(path.join(directory, 'image.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+  const result = await checkDiffLimits(100, 100_000, 10000, directory);
+  equal(result.withinLimits, false);
+  deepEqual(result.binaryFiles, ['image.png']);
+});
+
 test('prepareWorktree runs the configured command in the worktree with its own timeout', async () => {
   let received: unknown;
   await withExecFileImplementation((async (...args: unknown[]) => {

@@ -53,11 +53,29 @@ test('nightly human sign-off is the first need and quality-budget stop is visibl
   equal(data.nightlyPullRequest?.branch, 'night/2026-04-01');
   const markdown = await generateMarkdownReport(amended);
   ok(markdown.indexOf('Nightly PR #44') < markdown.indexOf('**S1**: Reviewer rejected'));
-  ok(markdown.includes('Human sign-off: required before merge to main'));
+  ok(markdown.includes('Human sign-off: required before merge to the configured base branch'));
   ok(markdown.includes('new_coverage=ERROR. No new jobs will start.'));
   const html = await generateHtmlReport(amended);
   ok(html.includes('Nightly PR #44'));
   ok(html.includes('new_coverage=ERROR'));
+});
+
+test('only an observed base-branch move produces a movement warning in both reports', async () => {
+  const nightly = entry('nightly', 'published', '2026-04-02T00:00:00.000Z', { branch: 'night/2026-04-01', prNumber: '44', prUrl: 'https://example.test/pull/44' });
+  const baseline = entry('base_branch', 'baseline', '2026-04-01T22:00:00.000Z', { branch: 'master', reason: 'master started at abc.' });
+  const unchanged = entry('base_branch', 'unchanged', '2026-04-02T00:00:00.000Z', { branch: 'master', reason: 'master remained at abc; it did not move during the shift.' });
+  const stable = ledgerReport([...ledger, nightly, baseline, unchanged]);
+  equal(stable.baseBranchStatus, unchanged.reason);
+  ok(!stable.needsYou[0]?.reason.includes('moved during the shift'));
+  ok(!(await generateHtmlReport([...ledger, nightly, baseline, unchanged])).includes('MOVED:'));
+  const moved = entry('base_branch', 'moved', '2026-04-02T00:00:00.000Z', { branch: 'master', reason: 'Base branch master moved during the shift: abc to def. No rebase or force-push was performed.' });
+  const data = ledgerReport([...ledger, nightly, baseline, moved]);
+  equal(data.baseBranchStatus, `MOVED: ${moved.reason}`);
+  ok(data.needsYou[0]?.reason.includes(moved.reason ?? ''));
+  ok((await generateMarkdownReport([...ledger, nightly, baseline, moved])).includes(moved.reason ?? ''));
+  const stableAfterMoving = ledgerReport([...ledger, nightly, baseline, moved, { ...unchanged, timestamp: '2026-04-02T00:01:00.000Z' }]);
+  equal(stableAfterMoving.baseBranchStatus, `MOVED: ${moved.reason}`);
+  ok(stableAfterMoving.needsYou[0]?.reason.includes(moved.reason ?? ''));
 });
 
 test('report generation rejects a number that is not in the ledger', async () => {

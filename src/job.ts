@@ -28,7 +28,7 @@ import { logEvent } from './nightlog.js';
 import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.js';
 import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
-import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists } from './git.js';
+import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
 import { findPullRequest, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
 import { getQualityGateDetails, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
@@ -85,14 +85,14 @@ export interface JobDependencies {
   readonly runTirion: (promptFile: string, timeoutMs: number, cwd: string) => Promise<TirionResult>;
   readonly runPrepareCommand: (command: string, timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly runTests: (timeoutMs: number, cwd: string) => Promise<boolean>;
-  readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) => Promise<{ withinLimits: boolean; files: number; lines: number }>;
+  readonly checkDiffLimits: (maxFiles: number, maxLines: number, timeoutMs: number, cwd: string) => Promise<DiffStats & { withinLimits: boolean }>;
   readonly checkChangedFiles: (timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly addWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
-  readonly createWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string, baseBranch: string) => Promise<void>;
+  readonly createWorktree: (branch: string, cwd: string, baseBranch: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly worktreeExists: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
   readonly removeWorktree: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly pruneWorktrees: (timeoutMs: number, repositoryDir: string) => Promise<void>;
-  readonly getDiffStats: (timeoutMs: number, cwd: string) => Promise<{ files: number; lines: number }>;
+  readonly getDiffStats: (timeoutMs: number, cwd: string) => Promise<DiffStats>;
   readonly getDiff: (timeoutMs: number, cwd: string) => Promise<string>;
   readonly branchExistsOnOrigin: (branch: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
   readonly getCommitSha?: (timeoutMs: number, cwd: string) => Promise<string>;
@@ -291,7 +291,7 @@ async function prepareWorktree(deps: JobDependencies, input: JobInput): Promise<
   } catch (error) {
     if (await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) return;
     await removeLeftoverWorktree(deps, input);
-    await deps.createWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir, `origin/${deps.baseBranch}`);
+    await deps.createWorktree(branch, deps.worktreeDir, `origin/${deps.baseBranch}`, deps.timeoutMs, deps.repositoryDir);
     await logEvent(input.runId, input.issueKey, 'pick', `Created new branch after add failed: ${errorText(error)}`);
   }
 }
@@ -380,6 +380,7 @@ async function checkChange(config: Config, deps: JobDependencies): Promise<Check
   }
   if (!prepared) reason = 'Worktree preparation command failed.';
   else if (!testsPassed) reason = 'Target tests failed.';
+  else if (diff.binaryFiles !== undefined) reason = `Binary file changes are not allowed: ${diff.binaryFiles.join(', ')}.`;
   else if (!diff.withinLimits) reason = `Diff exceeds limits: ${diff.files} files, ${diff.lines} changed lines.`;
   const diffText = await deps.getDiff(deps.timeoutMs, deps.worktreeDir);
   return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText };

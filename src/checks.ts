@@ -2,7 +2,7 @@
 // Runs target test command, enforces max files/lines, refuses changes to tests/lockfiles/CI/config
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { readNumstat } from './git.js';
+import { readNumstat, type DiffStats } from './git.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -45,12 +45,12 @@ export async function checkDiffLimits(
   maxLines: number,
   timeoutMs: number = 10000,
   cwd?: string
-): Promise<{ withinLimits: boolean; files: number; lines: number }> {
+): Promise<DiffStats & { withinLimits: boolean }> {
   try {
     await execFileImpl('git', ['add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     const { stdout } = await execFileImpl('git', ['diff', '--cached', '--numstat'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
     const stats = readNumstat(stdout);
-    return { ...stats, withinLimits: stats.files <= maxFiles && stats.lines <= maxLines };
+    return { ...stats, withinLimits: stats.binaryFiles === undefined && stats.files <= maxFiles && stats.lines <= maxLines };
   } catch (error) {
     throw new Error(`Failed to check diff limits: ${error instanceof Error ? error.message : String(error)}`);
   }

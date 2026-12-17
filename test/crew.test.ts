@@ -13,7 +13,7 @@ import type { LedgerEntry } from '../src/report.js';
 import type { SonarIssue } from '../src/sonar.js';
 
 const config: Config = {
-  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo',
+  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo', baseBranch: 'master',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1', scoutModel: 'scout', fixerModel: 'fixer', reviewerModel: 'reviewer', reporterModel: 'reporter',
   fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', prepareTimeoutMs: 5000, maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 10,
 };
@@ -27,7 +27,7 @@ function fakeNightly(directory: string, overrides: Partial<NightlyDependencies> 
   const recorded: LedgerEntry[] = [];
   const deps: NightlyDependencies = {
     repositoryDir: directory, localBranchExists: async () => true, createBranch: async () => {},
-    branchExistsOnOrigin: async () => true, push: async () => {}, findPullRequest: async () => null,
+    branchExistsOnOrigin: async () => true, remoteBranchSha: async () => '0123456789abcdef0123456789abcdef01234567', push: async () => {}, findPullRequest: async () => null,
     openPullRequest: async () => '99', updatePullRequest: async () => {},
     getQualityGate: async () => ({ status: 'OK', conditions: [], readAt: '2026-04-02T00:00:00.000Z' }),
     record: async (entry) => { recorded.push({ ...entry, timestamp: '2026-04-02T00:00:00.000Z' }); },

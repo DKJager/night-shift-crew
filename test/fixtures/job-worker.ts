@@ -11,7 +11,7 @@ const input: JobInput = {
 };
 const config: Config = {
   sonarHost: 'https://sonar.example.test', sonarToken: 'test-sonar-token',
-  githubToken: 'test-github-token', githubOwner: 'owner', githubRepo: 'repository',
+  githubToken: 'test-github-token', githubOwner: 'owner', githubRepo: 'repository', baseBranch: 'master',
   omegaApiKey: 'test-model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',
   fixerModelMaker: 'Maker A', reviewerModelMaker: 'Maker B', prepareTimeoutMs: 5000,
