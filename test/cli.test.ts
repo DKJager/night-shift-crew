@@ -56,6 +56,10 @@ test('report uses an explicit run or the current run and does not load credentia
   const absent = harness({ currentShift: async () => null });
   await rejects(runCli(['report'], absent.dependencies), /No run to report/);
   equal(absent.calls.some((call) => call.name === 'writeReports'), false);
+
+  const traversal = harness();
+  await rejects(runCli(['report', '../outside'], traversal.dependencies), /inside this repository's runs folder/);
+  equal(traversal.calls.some((call) => call.name === 'writeReports'), false);
 });
 
 test('unknown commands fail before loading credentials or running work', async () => {

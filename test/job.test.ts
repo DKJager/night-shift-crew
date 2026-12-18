@@ -1,6 +1,6 @@
 import { deepEqual, equal, ok, rejects, strictEqual } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -373,13 +373,26 @@ test('the job worker confines its output to the worktree', async (context) => {
   await rejects(readFile(path.join(directory, 'outside.jsonl')), { code: 'ENOENT' });
 });
 
-function executeWorker(workerPath: string, directory: string, mode: string): Promise<string> {
+test('the job worker rejects a directory outside the temporary and runs roots', async (context) => {
+  const workerPath = path.resolve('test/fixtures/job-worker.ts');
+  const error = await executeWorker(workerPath, process.cwd(), 'escape', 1);
+  ok(error.includes('system temporary directory'));
+
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-symlink-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const escape = path.join(directory, 'escape');
+  await symlink(process.cwd(), escape, 'dir');
+  const symlinkError = await executeWorker(workerPath, escape, 'escape', 1);
+  ok(symlinkError.includes('system temporary directory'));
+});
+
+function executeWorker(workerPath: string, directory: string, mode: string, expectedExitCode = 0): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', workerPath, directory, mode], { cwd: process.cwd(), stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
     child.once('error', reject);
-    child.once('exit', (code) => code === 0 ? resolve(stderr) : reject(new Error(`Worker failed (${code}): ${stderr}`)));
+    child.once('exit', (code) => code === expectedExitCode ? resolve(stderr) : reject(new Error(`Worker failed (${code}): ${stderr}`)));
   });
 }
 

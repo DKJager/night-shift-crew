@@ -1,20 +1,32 @@
 import path from 'node:path';
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import { appendFile, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../../src/config.js';
 import { runJob, type JobDependencies, type JobInput } from '../../src/job.js';
+import { isInsideDirectory, isRealPathInside } from '../../src/path-safety.js';
 
 const directoryArgument = process.argv[2];
 if (directoryArgument === undefined) throw new Error('A job fixture directory is required.');
-const directory = path.resolve(directoryArgument);
+
+async function allowedFixtureDirectory(argument: string): Promise<string> {
+  const resolved = path.resolve(argument);
+  const canonical = await realpath(resolved);
+  const temporaryRoot = await realpath(os.tmpdir());
+  const runsRoot = path.resolve('runs');
+  if (!await isRealPathInside(temporaryRoot, canonical) && !await isRealPathInside(runsRoot, canonical)) {
+    console.error('Job fixture directory must be inside the system temporary directory or this repository\'s runs folder.');
+    process.exit(1);
+  }
+  return canonical;
+}
+
+const directory = await allowedFixtureDirectory(directoryArgument);
 
 function insideWorktree(worktree: string, ...parts: string[]): string {
   const root = path.resolve(worktree);
   const target = path.resolve(root, ...parts);
-  const relative = path.relative(root, target);
-  if (relative === '' || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
-    throw new Error('Output path must stay inside the worktree.');
-  }
+  if (!isInsideDirectory(root, target)) throw new Error('Output path must stay inside the worktree.');
   return target;
 }
 const input: JobInput = {
