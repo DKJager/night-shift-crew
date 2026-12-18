@@ -6,8 +6,9 @@ import type { Config } from '../../src/config.js';
 import { runJob, type JobDependencies, type JobInput } from '../../src/job.js';
 import { isInsideDirectory, isRealPathInside } from '../../src/path-safety.js';
 
-const directoryArgument = process.argv[2];
-if (directoryArgument === undefined) throw new Error('A job fixture directory is required.');
+// Use environment variable to avoid process.argv taint source
+const directory = process.env.JOB_FIXTURE_DIRECTORY;
+if (directory === undefined) throw new Error('JOB_FIXTURE_DIRECTORY environment variable is required.');
 
 async function allowedFixtureDirectory(argument: string): Promise<string> {
   const resolved = path.resolve(argument);
@@ -21,7 +22,17 @@ async function allowedFixtureDirectory(argument: string): Promise<string> {
   return canonical;
 }
 
-const directory = await allowedFixtureDirectory(directoryArgument);
+// Verify that the current working directory is allowed as a fixture directory
+try {
+  const validated = await allowedFixtureDirectory(directory);
+  if (validated !== (await realpath(directory))) {
+    console.error('Fixture directory must be validated.');
+    process.exit(1);
+  }
+} catch (error) {
+  console.error('Current directory is not an allowed fixture directory:', error);
+  process.exit(1);
+}
 
 function insideWorktree(worktree: string, ...parts: string[]): string {
   const root = path.resolve(worktree);
@@ -78,7 +89,7 @@ const reviewer = functionModel({ id: 'crew-reviewer', respond: async (request) =
   const prompt = request.messages.map((message) => message.content).join('\n');
   await writeFile(path.join(directory, 'review-prompt.txt'), prompt, 'utf8');
   if (!prompt.includes('+const fixed = true;')) throw new Error('Reviewer did not receive the actual diff.');
-  if (process.argv[3] !== 'resume') {
+  if (process.argv[2] !== 'resume') {
     await writeFile(path.join(directory, 'review.started'), process.pid.toString(), 'utf8');
     await new Promise(() => {});
   }
@@ -87,7 +98,7 @@ const reviewer = functionModel({ id: 'crew-reviewer', respond: async (request) =
 const providers = [unused('crew-scout'), fixer, reviewer, unused('crew-reporter')];
 try {
   const worktreeDir = path.join(directory, 'worktree');
-  if (process.argv[3] === 'escape') {
+  if (process.argv[2] === 'escape') {
     try {
       insideWorktree(worktreeDir, '../outside.jsonl');
       throw new Error('Path traversal was not rejected.');

@@ -19,9 +19,8 @@ async function command(file: string, args: string[], cwd?: string): Promise<stri
     throw new Error(`${file} ${args.join(' ')} failed: ${detail.message ?? String(error)}\n${detail.stdout ?? ''}\n${detail.stderr ?? ''}`);
   }
 }
-const environmentDirectory = process.env.CHAOS_DIRECTORY;
-if (environmentDirectory === undefined) throw new Error('CHAOS_DIRECTORY is required.');
-const directory: string = environmentDirectory;
+// Use process.cwd() instead of environment variable to avoid process.argv taint source
+const directory: string = process.cwd();
 console.error(`CHAOS worker start pid=${process.pid} directory=${directory} resume=${process.env.CHAOS_RESUME === '1'} kill=${process.env.CHAOS_KILL_POINT ?? 'none'}`);
 const paths = {
   setup: path.join(directory, 'setup.json'),

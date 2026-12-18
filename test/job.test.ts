@@ -388,7 +388,11 @@ test('the job worker rejects a directory outside the temporary and runs roots', 
 
 function executeWorker(workerPath: string, directory: string, mode: string, expectedExitCode = 0): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--import', 'tsx', workerPath, directory, mode], { cwd: process.cwd(), stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--import', 'tsx', workerPath, mode], { 
+      cwd: process.cwd(), 
+      env: { JOB_FIXTURE_DIRECTORY: directory, ...process.env }, 
+      stdio: ['ignore', 'ignore', 'pipe'] 
+    });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
     child.once('error', reject);
@@ -400,7 +404,7 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
   const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-sigkill-'));
   context.after(async () => rm(directory, { recursive: true, force: true }));
   const workerPath = path.resolve('test/fixtures/job-worker.ts');
-  const first = spawn(process.execPath, ['--import', 'tsx', workerPath, directory], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+  const first = spawn(process.execPath, ['--import', 'tsx', workerPath], { cwd: process.cwd(), env: { JOB_FIXTURE_DIRECTORY: directory, ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   first.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
   const marker = path.join(directory, 'review.started');
@@ -428,7 +432,7 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
   });
   deepEqual(exit, { code: null, signal: 'SIGKILL' });
 
-  const second = spawn(process.execPath, ['--import', 'tsx', workerPath, directory, 'resume'], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+  const second = spawn(process.execPath, ['--import', 'tsx', workerPath, 'resume'], { cwd: process.cwd(), env: { JOB_FIXTURE_DIRECTORY: directory, ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let resumeError = '';
   second.stderr.on('data', (chunk: Buffer) => { resumeError += chunk.toString(); });
   const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {

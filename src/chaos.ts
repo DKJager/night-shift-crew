@@ -37,10 +37,9 @@ function runWorker(directory: string, point?: string, resume = false): Promise<E
   console.error(`CHAOS ${phase} start directory=${directory}`);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx', workerPath()], {
-      cwd: process.cwd(),
+      cwd: directory,
       env: {
         ...process.env,
-        CHAOS_DIRECTORY: directory,
         PATH: `${path.join(directory, 'bin')}:${process.env.PATH ?? ''}`,
         ...(point === undefined ? {} : { CHAOS_KILL_POINT: point }),
         ...(resume ? { CHAOS_RESUME: '1' } : {}),
