@@ -56,6 +56,20 @@ test('loadConfig should load and validate configuration', () => {
   }
 });
 
+test('SONAR_TOKEN is optional and blank means anonymous access', () => {
+  process.env = { ...originalEnv, ...mockEnv };
+  try {
+    delete process.env.SONAR_TOKEN;
+    equal(loadConfig().sonarToken, '');
+    process.env.SONAR_TOKEN = '   ';
+    equal(loadConfig().sonarToken, '');
+    process.env.SONAR_TOKEN = 'configured-token';
+    equal(loadConfig().sonarToken, 'configured-token');
+  } finally {
+    process.env = originalEnv;
+  }
+});
+
 test('loadConfig requires every model name and independent makers', () => {
   for (const name of ['SCOUT_MODEL', 'FIXER_MODEL', 'REVIEWER_MODEL', 'REPORTER_MODEL', 'FIXER_MODEL_MAKER', 'REVIEWER_MODEL_MAKER']) {
     process.env = { ...originalEnv, ...mockEnv };

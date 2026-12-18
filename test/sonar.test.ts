@@ -56,6 +56,21 @@ test('searchIssues should fetch issues from SonarQube API', async () => {
   deepEqual(issues, mockIssues);
 });
 
+test('an empty Sonar token sends no Authorization header', async () => {
+  delete process.env.SONAR_TOKEN;
+  try {
+    setFetchImplementation((async (_url: string, options: { headers: Record<string, string> }) => {
+      equal('Authorization' in options.headers, false);
+      equal(options.headers['Content-Type'], 'application/json');
+      return { ok: true, json: async () => ({ issues: [] }) };
+    }) as unknown as Parameters<typeof setFetchImplementation>[0]);
+    deepEqual(await searchIssues('test-project'), []);
+    await getQualityGateDetails('test-project', '123', 30_000, { sonarHost: 'https://sonarqube.example.com', sonarToken: '' });
+  } finally {
+    process.env.SONAR_TOKEN = 'test-token';
+  }
+});
+
 test('searchIssues should throw error on API failure', async () => {
   const mockFetch = async () => ({
     ok: false,

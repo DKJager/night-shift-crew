@@ -175,10 +175,10 @@ async function unfinishedCheckpoints(options: CrewOptions): Promise<JobCheckpoin
     throw error;
   }
   const pending: JobCheckpoint[] = [];
-  for (const runId of names.sort()) {
+  for (const runId of names.sort((left, right) => left.localeCompare(right))) {
     let files: string[];
     try { files = await readdir(path.join(runsDirectory(options), runId)); } catch { continue; }
-    for (const file of files.filter((name) => name.endsWith('.checkpoint.json')).sort()) {
+    for (const file of files.filter((name) => name.endsWith('.checkpoint.json')).sort((left, right) => left.localeCompare(right))) {
       const saved = await readJsonFile<JobCheckpoint>(path.join(runsDirectory(options), runId, file));
       if (saved.input?.runId !== runId || saved.checkpoint === undefined) throw new Error(`Checkpoint ${file} does not belong to run ${runId}.`);
       if (saved.result === undefined && saved.checkpoint.phase !== 'finished') pending.push(saved);

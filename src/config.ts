@@ -120,7 +120,7 @@ export function loadConfig(mode: 'shift' | 'reviewer-exam' | 'github-check' = 's
   if (mode === 'github-check') return loadGitHubConfig();
   const config: Config = {
     sonarHost: requiredUrl(errors, 'SONAR_HOST'),
-    sonarToken: requiredString(errors, 'SONAR_TOKEN'),
+    sonarToken: optionalString('SONAR_TOKEN') ?? '',
     ...githubAuthentication(errors),
     githubOwner: requiredString(errors, 'GITHUB_OWNER'),
     githubRepo: requiredString(errors, 'GITHUB_REPO'),

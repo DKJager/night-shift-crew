@@ -4,8 +4,19 @@ import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../../src/config.js';
 import { runJob, type JobDependencies, type JobInput } from '../../src/job.js';
 
-const directory = process.argv[2];
-if (directory === undefined) throw new Error('A job fixture directory is required.');
+const directoryArgument = process.argv[2];
+if (directoryArgument === undefined) throw new Error('A job fixture directory is required.');
+const directory = path.resolve(directoryArgument);
+
+function insideWorktree(worktree: string, ...parts: string[]): string {
+  const root = path.resolve(worktree);
+  const target = path.resolve(root, ...parts);
+  const relative = path.relative(root, target);
+  if (relative === '' || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
+    throw new Error('Output path must stay inside the worktree.');
+  }
+  return target;
+}
 const input: JobInput = {
   issueKey: 'S123', runId: 'crash-test', file: 'src/example.ts', instruction: 'Fix the one reported issue.',
 };
@@ -63,13 +74,25 @@ const reviewer = functionModel({ id: 'crew-reviewer', respond: async (request) =
 } });
 const providers = [unused('crew-scout'), fixer, reviewer, unused('crew-reporter')];
 try {
+  const worktreeDir = path.join(directory, 'worktree');
+  if (process.argv[3] === 'escape') {
+    try {
+      insideWorktree(worktreeDir, '../outside.jsonl');
+      throw new Error('Path traversal was not rejected.');
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'Output path must stay inside the worktree.') throw error;
+      process.exit(0);
+    }
+  }
   const result = await runJob(config, input, {
     checkpointDir: directory,
-    worktreeDir: path.join(directory, 'worktree'),
+    worktreeDir,
     dependencies,
     providers,
   });
-  await appendFile(path.join(directory, 'completed.jsonl'), JSON.stringify(result) + '\n', 'utf8');
+  const completedPath = insideWorktree(worktreeDir, 'completed.jsonl');
+  await mkdir(worktreeDir, { recursive: true });
+  await appendFile(completedPath, JSON.stringify(result) + '\n', 'utf8');
 } catch (error) {
   await writeFile(path.join(directory, 'worker-error.json'), JSON.stringify({ error: error instanceof Error ? error.stack : String(error) }, null, 2), 'utf8');
   process.exitCode = 1;

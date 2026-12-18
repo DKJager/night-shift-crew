@@ -56,7 +56,8 @@ Every step is checkpointed to disk, and outside effects are idempotent and recor
 ```bash
 # SonarQube Cloud settings
 SONAR_HOST=https://sonarqube.example.com
-SONAR_TOKEN=your_sonarqube_token
+# Optional for public projects; leave empty to omit the Authorization header.
+SONAR_TOKEN=
 
 # GitHub settings
 GITHUB_TOKEN=your_github_token

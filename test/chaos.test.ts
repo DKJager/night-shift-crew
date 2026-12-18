@@ -36,16 +36,16 @@ test('full chaos mode keeps every discovered kill point', () => {
   deepEqual(selectKillPoints(points, false), points);
 });
 
-test('quick chaos mode fails if a required kind was not observed', () => {
-  rejects(async () => selectKillPoints(points.filter((point) => !point.startsWith('executed:')), true),
+test('quick chaos mode fails if a required kind was not observed', async () => {
+  await rejects(async () => selectKillPoints(points.filter((point) => !point.startsWith('executed:')), true),
     /Quick mode requires one kill point of each of its six kinds/);
 });
 
-test('chaos arguments accept quick mode and reject unknown flags', () => {
+test('chaos arguments accept quick mode and reject unknown flags', async () => {
   deepEqual(parseChaosArguments([]), { quick: false });
   deepEqual(parseChaosArguments(['--quick']), { quick: true });
   equal(parseChaosArguments(['--quick', '--quick']).quick, true);
-  rejects(async () => parseChaosArguments(['--unknown']), /Usage: npm run chaos -- \[--quick\]/);
+  await rejects(async () => parseChaosArguments(['--unknown']), /Usage: npm run chaos -- \[--quick\]/);
 });
 
 test('quick chaos runs from a clean clone without a runs directory', { timeout: 120_000 }, async (context) => {

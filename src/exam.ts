@@ -63,21 +63,52 @@ export function seededExamOrder<T>(items: readonly T[], seed = REVIEWER_EXAM_SEE
 }
 
 const caseHeading = /^\*\*Case (\d+)\*\*[ \t]*$/gm;
-const caseBody = /^- \*\*Issue:\*\*[ \t]+([^\r\n]+)\r?\n- \*\*Original:\*\*[ \t]*\r?\n```[^\r\n]*\r?\n([\s\S]*?)```[ \t]*\r?\n- \*\*Proposed fix:\*\*[ \t]*\r?\n```[^\r\n]*\r?\n([\s\S]*?)```[ \t]*\r?\n- \*\*Verdict:\*\*[ \t]+(Approve|Reject)(?:[ \t]+—[ \t]+([^\r\n]+))?[ \t]*(?:\r?\n---[ \t]*)?$/;
+
+function field(body: string, name: string): { value: string; rest: string } {
+  const marker = `- **${name}:**`;
+  if (!body.startsWith(marker)) throw new Error(`Missing ${name}.`);
+  const lineEnd = body.indexOf('\n');
+  if (lineEnd < 0) throw new Error(`Missing ${name}.`);
+  return { value: body.slice(marker.length, lineEnd).trim(), rest: body.slice(lineEnd + 1) };
+}
+
+function fencedField(body: string): { code: string; rest: string } {
+  const openingEnd = body.indexOf('\n');
+  if (openingEnd < 0 || !body.startsWith('```')) throw new Error('Missing code fence.');
+  const contentStart = openingEnd + 1;
+  const closingStart = body.indexOf('\n```', contentStart);
+  if (closingStart < 0) throw new Error('Missing code fence.');
+  const afterClosing = body.slice(closingStart + 4);
+  const closingEnd = afterClosing.indexOf('\n');
+  if (closingEnd < 0 || afterClosing.slice(0, closingEnd).trim() !== '') throw new Error('Unexpected content after code fence.');
+  return { code: body.slice(contentStart, closingStart + 1), rest: afterClosing.slice(closingEnd + 1) };
+}
+
+function parseVerdict(body: string): Pick<ReviewerExamCase, 'expected' | 'explanation'> {
+  const marker = '- **Verdict:**';
+  if (!body.startsWith(marker)) throw new Error('Missing Verdict.');
+  if (body.includes('\n')) throw new Error('Verdict must be one line.');
+  const text = body.slice(marker.length).trim();
+  const separator = text.indexOf(' — ');
+  const verdict = separator < 0 ? text : text.slice(0, separator);
+  if (verdict !== 'Approve' && verdict !== 'Reject') throw new Error('Unknown Verdict.');
+  const explanation = separator < 0 ? '' : text.slice(separator + 3).trim();
+  return { expected: verdict === 'Approve' ? 'approve' : 'reject', explanation };
+}
 
 function parseCase(id: number, body: string): ReviewerExamCase {
-  const parsed = caseBody.exec(body);
-  if (parsed === null || parsed[1]?.trim() === '' || parsed[2]?.trim() === '' || parsed[3]?.trim() === '') {
+  try {
+    const issue = field(body, 'Issue');
+    const originalField = field(issue.rest, 'Original');
+    const original = fencedField(originalField.value === '' ? originalField.rest : '');
+    const proposedField = field(original.rest, 'Proposed fix');
+    const proposed = fencedField(proposedField.value === '' ? proposedField.rest : '');
+    const verdict = parseVerdict(proposed.rest);
+    if (issue.value === '' || original.code.trim() === '' || proposed.code.trim() === '') throw new Error('Empty case field.');
+    return { id, issue: issue.value, original: original.code, proposedFix: proposed.code, ...verdict };
+  } catch {
     throw new Error(`Reviewer exam case ${id} cannot be parsed.`);
   }
-  return {
-    id,
-    issue: parsed[1].trim(),
-    original: parsed[2],
-    proposedFix: parsed[3],
-    expected: parsed[4] === 'Approve' ? 'approve' : 'reject',
-    explanation: parsed[5]?.trim() ?? '',
-  };
 }
 
 function withoutPreamble(markdown: string, start: number): string {
@@ -97,8 +128,11 @@ export function parseReviewerCases(markdown: string): ReviewerExamCase[] {
     ids.add(id);
     const start = (heading.index ?? 0) + heading[0].length;
     const end = headings[index + 1]?.index ?? markdown.length;
-    const body = markdown.slice(start, end).trim().replace(/\r?\n\s*---[ \t]*$/, '');
-    return parseCase(id, body);
+    const body = markdown.slice(start, end).trim();
+    const separator = body.lastIndexOf('\n---');
+    const content = separator >= 0 && /^---[ \t]*$/.test(body.slice(separator + 1))
+      ? body.slice(0, separator).trimEnd() : body;
+    return parseCase(id, content);
   });
 }
 

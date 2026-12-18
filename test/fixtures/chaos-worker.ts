@@ -70,7 +70,7 @@ function object(value: unknown): Record<string, unknown> {
 
 async function githubServer(state: { pullRequest: PullRequest | null }): Promise<{ server: Server; url: string }> {
   return serve(async (request, response, body) => {
-    const url = new URL(request.url ?? '/', 'http://github.fake');
+    const url = new URL(request.url ?? '/', 'https://github.invalid');
     await recordRequest({ service: 'github', method: request.method ?? '', url: request.url ?? '', ...(request.method === 'GET' ? {} : { mutation: `${request.method} ${url.pathname}` }) });
     if (request.method === 'GET' && url.pathname === '/repos/owner/repository/pulls') {
       response.end(JSON.stringify(state.pullRequest === null ? [] : [state.pullRequest]));
@@ -81,7 +81,7 @@ async function githubServer(state: { pullRequest: PullRequest | null }): Promise
       const input = object(body);
       state.pullRequest = {
         number: 17, title: String(input.title), state: 'open', merged_at: null,
-        head: { ref: String(input.head) }, body: String(input.body), html_url: 'http://github.fake/pull/17',
+        head: { ref: String(input.head) }, body: String(input.body), html_url: 'https://github.invalid/pull/17',
       };
     } else if (request.method === 'PATCH' && url.pathname === '/repos/owner/repository/pulls/17' && state.pullRequest !== null) {
       const input = object(body);

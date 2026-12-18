@@ -75,7 +75,7 @@ function throwsForBranch(value: string): void {
   equal(threw, true, `unsafe issue key should fail: ${JSON.stringify(value)}`);
 }
 
-test('structured tool results and reviewer decisions reject malformed output', () => {
+test('structured tool results and reviewer decisions reject malformed output', async () => {
   const result = { exitCode: 0, summary: 'Fixed.', sessionId: 'session-1' };
   deepEqual(readTirionResult({ toolResults: [{ name: 'run_tirion', ok: true, content: JSON.stringify(result) }] }), result);
   deepEqual(readTirionResult({ toolResults: [{ name: 'run_tirion', ok: true, content: result }] }), result);
@@ -86,7 +86,7 @@ test('structured tool results and reviewer decisions reject malformed output', (
   deepEqual(readJobResult({ status: 'left_open', issueKey: 'S123', branch: 'crew/S123', reason: 'Gate failed.', prNumber: '17' }), {
     status: 'left_open', issueKey: 'S123', branch: 'crew/S123', reason: 'Gate failed.', prNumber: '17',
   });
-  rejects(async () => readJobResult({ status: 'unknown' }), /no settlement result/);
+  await rejects(async () => readJobResult({ status: 'unknown' }), /no settlement result/);
 });
 
 test('the graph contains only the seven specified job steps and skips publish after a failed check', async (context) => {
@@ -365,6 +365,24 @@ test('effect intents reconcile with real state before repeating an outside effec
   deepEqual(records.filter((record) => record.detail === 'pull_request').map((record) => record.outcome), ['intent', 'done']);
 });
 
+test('the job worker confines its output to the worktree', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-output-path-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const workerPath = path.resolve('test/fixtures/job-worker.ts');
+  await executeWorker(workerPath, directory, 'escape');
+  await rejects(readFile(path.join(directory, 'outside.jsonl')), { code: 'ENOENT' });
+});
+
+function executeWorker(workerPath: string, directory: string, mode: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', workerPath, directory, mode], { cwd: process.cwd(), stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once('error', reject);
+    child.once('exit', (code) => code === 0 ? resolve(stderr) : reject(new Error(`Worker failed (${code}): ${stderr}`)));
+  });
+}
+
 test('SIGKILL during review resumes from disk without repeating any finished effect', { timeout: 30000 }, async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-sigkill-'));
   context.after(async () => rm(directory, { recursive: true, force: true }));
@@ -404,7 +422,9 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
     second.once('error', reject);
     second.once('exit', (code, signal) => resolve({ code, signal }));
   });
-  deepEqual(result, { code: 0, signal: null }, `Resume failed: ${resumeError}`);
+  let failure = '';
+  try { failure = await readFile(path.join(directory, 'worker-error.json'), 'utf8'); } catch { /* No worker error was recorded. */ }
+  deepEqual(result, { code: 0, signal: null }, `Resume failed: ${resumeError}\n${failure}`);
   const calls = (await readFile(path.join(directory, 'calls.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { name: string; args: unknown[] });
   deepEqual(calls.map((call) => call.name).filter((name) => !['getDiffStats', 'findPullRequest'].includes(name)), ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'branchExistsOnOrigin', 'commit', 'push', 'openPullRequest', 'getQualityGateStatus', 'mergePullRequest']);
   for (const name of ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'commit', 'push', 'openPullRequest', 'mergePullRequest']) {
@@ -417,7 +437,7 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
   for (const step of ['pick', 'fix', 'check', 'publish', 'gate', 'settle']) {
     equal(effects.filter((effect) => effect.step === step).length, 1, `${step} must not run twice after SIGKILL`);
   }
-  const completed = (await readFile(path.join(directory, 'completed.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { result: { status: string }; resumed: boolean });
+  const completed = (await readFile(path.join(directory, 'worktree', 'completed.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { result: { status: string }; resumed: boolean });
   equal(completed.length, 1);
   equal(completed[0]?.result.status, 'merged');
   equal(completed[0]?.resumed, true);

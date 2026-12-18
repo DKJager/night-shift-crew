@@ -39,8 +39,10 @@ async function request(url: URL, token: string, timeoutMs: number): Promise<unkn
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token !== '') headers.Authorization = `Bearer ${token}`;
       const response = await fetchImpl(url.toString(), {
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        headers,
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (response.ok) return await response.json();
