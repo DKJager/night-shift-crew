@@ -1,7 +1,12 @@
+import type { GitHubConfig } from './github.js';
+
 export interface Config {
   sonarHost: string;
   sonarToken: string;
-  githubToken: string;
+  githubToken: string | undefined;
+  githubAppId?: string;
+  githubAppInstallationId?: string;
+  githubAppKeyFile?: string;
   githubOwner: string;
   githubRepo: string;
   baseBranch: string;
@@ -38,6 +43,36 @@ function requiredString(errors: string[], name: string): string {
   return value;
 }
 
+function optionalString(name: string): string | undefined {
+  const value = process.env[name]?.trim();
+  return value === '' ? undefined : value;
+}
+
+function githubAuthentication(errors: string[]): Pick<Config, 'githubToken' | 'githubAppId' | 'githubAppInstallationId' | 'githubAppKeyFile'> {
+  const githubToken = optionalString('GITHUB_TOKEN');
+  const githubAppId = optionalString('GITHUB_APP_ID');
+  const githubAppInstallationId = optionalString('GITHUB_APP_INSTALLATION_ID');
+  const githubAppKeyFile = optionalString('GITHUB_APP_KEY_FILE');
+  if (githubToken === undefined) {
+    if (githubAppId === undefined) errors.push('GITHUB_APP_ID is required when GITHUB_TOKEN is not set');
+    if (githubAppInstallationId === undefined) errors.push('GITHUB_APP_INSTALLATION_ID is required when GITHUB_TOKEN is not set');
+    if (githubAppKeyFile === undefined) errors.push('GITHUB_APP_KEY_FILE is required when GITHUB_TOKEN is not set');
+  }
+  return { githubToken, githubAppId, githubAppInstallationId, githubAppKeyFile };
+}
+
+export function loadGitHubConfig(): GitHubConfig {
+  const errors: string[] = [];
+  const config: GitHubConfig = {
+    ...githubAuthentication(errors),
+    githubOwner: requiredString(errors, 'GITHUB_OWNER'),
+    githubRepo: requiredString(errors, 'GITHUB_REPO'),
+    ...(process.env.GITHUB_API_URL === undefined ? {} : { githubApiUrl: requiredUrl(errors, 'GITHUB_API_URL') }),
+  };
+  if (errors.length > 0) throw new Error(`Invalid configuration: ${errors.join(', ')}`);
+  return config;
+}
+
 function requiredUrl(errors: string[], name: string): string {
   const value = requiredString(errors, name);
   if (value !== '') {
@@ -67,7 +102,8 @@ function positiveInteger(errors: string[], name: string, fallback: number): numb
 
 export function loadConfig(mode?: 'shift'): Config;
 export function loadConfig(mode: 'reviewer-exam'): ReviewerExamConfig;
-export function loadConfig(mode: 'shift' | 'reviewer-exam' = 'shift'): Config | ReviewerExamConfig {
+export function loadConfig(mode: 'github-check'): GitHubConfig;
+export function loadConfig(mode: 'shift' | 'reviewer-exam' | 'github-check' = 'shift'): Config | ReviewerExamConfig | GitHubConfig {
   const errors: string[] = [];
   if (mode === 'reviewer-exam') {
     const config: ReviewerExamConfig = {
@@ -81,10 +117,11 @@ export function loadConfig(mode: 'shift' | 'reviewer-exam' = 'shift'): Config | 
     if (errors.length > 0) throw new Error(`Invalid configuration: ${errors.join(', ')}`);
     return config;
   }
+  if (mode === 'github-check') return loadGitHubConfig();
   const config: Config = {
     sonarHost: requiredUrl(errors, 'SONAR_HOST'),
     sonarToken: requiredString(errors, 'SONAR_TOKEN'),
-    githubToken: requiredString(errors, 'GITHUB_TOKEN'),
+    ...githubAuthentication(errors),
     githubOwner: requiredString(errors, 'GITHUB_OWNER'),
     githubRepo: requiredString(errors, 'GITHUB_REPO'),
     baseBranch: requiredString(errors, 'BASE_BRANCH'),

@@ -99,6 +99,30 @@ test('the reviewer exam loads only its model configuration without Sonar or GitH
   }
 });
 
+test('GitHub App settings replace GITHUB_TOKEN only when all three are present', () => {
+  process.env = { ...originalEnv, ...mockEnv };
+  delete process.env.GITHUB_TOKEN;
+  throws(() => loadConfig(), /GITHUB_APP_ID is required when GITHUB_TOKEN is not set/);
+  const app = { GITHUB_APP_ID: '12345', GITHUB_APP_INSTALLATION_ID: '67890', GITHUB_APP_KEY_FILE: '/keys/app.pem' };
+  for (const name of Object.keys(app)) {
+    process.env = { ...originalEnv, ...mockEnv, ...app };
+    delete process.env.GITHUB_TOKEN;
+    delete process.env[name];
+    throws(() => loadConfig(), new RegExp(`${name} is required when GITHUB_TOKEN is not set`));
+  }
+  process.env = { ...originalEnv, ...mockEnv, ...app };
+  delete process.env.GITHUB_TOKEN;
+  const config = loadConfig();
+  equal(config.githubToken, undefined);
+  deepEqual([config.githubAppId, config.githubAppInstallationId, config.githubAppKeyFile], ['12345', '67890', '/keys/app.pem']);
+  process.env = { SONAR_HOST: 'https://ignored.example.test', ...app, GITHUB_OWNER: 'owner', GITHUB_REPO: 'repo' };
+  const check = loadConfig('github-check');
+  equal(check.githubAppKeyFile, '/keys/app.pem');
+  equal('baseBranch' in check, false);
+  equal('sonarHost' in check, false);
+  process.env = originalEnv;
+});
+
 test('BASE_BRANCH is required and preserved without a main fallback', () => {
   process.env = { ...originalEnv, ...mockEnv };
   delete process.env.BASE_BRANCH;

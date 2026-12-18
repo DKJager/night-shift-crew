@@ -2,6 +2,8 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { resolve } from 'node:path';
+import { sharedGitHubTokenProvider } from './github-auth.js';
+import type { GitHubConfig } from './github.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -161,10 +163,57 @@ export async function commit(message: string, timeoutMs: number = 30000, cwd?: s
   }
 }
 
-export async function push(branchName: string, timeoutMs: number = 60000, cwd?: string): Promise<void> {
+function redactError(error: unknown, token: string | undefined): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const withoutUrls = message.replace(/https:\/\/[^/@\s]+@/g, 'https://[redacted]@');
+  return token === undefined ? withoutUrls : withoutUrls.split(token).join('[redacted]');
+}
+
+function gitCredentialEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'credential.helper',
+    GIT_CONFIG_VALUE_0: '',
+    GIT_TERMINAL_PROMPT: '0',
+  };
+}
+
+async function authenticatedRemote(config: GitHubConfig, timeoutMs: number, cwd?: string): Promise<{ arguments: string[]; token?: string }> {
+  let token: string | undefined;
   try {
-    await execFileImpl('git', ['push', '-u', 'origin', branchName], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    const { stdout } = await execFileImpl('git', ['remote', 'get-url', 'origin'], {
+      timeout: timeoutMs,
+      ...(cwd === undefined ? {} : { cwd }),
+    });
+    const remote = stdout.trim();
+    if (!remote.startsWith('https://')) return { arguments: ['origin'] };
+    const url = new URL(remote);
+    if (url.username !== '' || url.password !== '') throw new Error('The origin HTTPS URL must not contain credentials.');
+    const auth = sharedGitHubTokenProvider(config);
+    token = await auth.token();
+    if (token.includes('\r') || token.includes('\n')) throw new Error('GitHub returned an invalid token.');
+    url.username = auth.appAuthentication ? 'x-access-token' : 'oauth2';
+    url.password = token;
+    // URL encodes token bytes when constructing its serialized form; git decodes
+    // userinfo before authenticating. This URL is never stored in repository config.
+    return { arguments: [url.toString()], token };
   } catch (error) {
-    throw new Error(`Failed to push: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`Failed to prepare authenticated push: ${redactError(error, token)}`);
+  }
+}
+
+export async function push(branchName: string, timeoutMs: number = 60000, cwd?: string, config?: import('./github.js').GitHubConfig): Promise<void> {
+  const remote = config === undefined
+    ? { arguments: ['origin'], token: undefined }
+    : await authenticatedRemote(config, timeoutMs, cwd);
+  try {
+    await execFileImpl('git', ['push', '-u', remote.arguments[0] as string, branchName], {
+      timeout: timeoutMs,
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(remote.token === undefined ? {} : { env: gitCredentialEnvironment() }),
+    });
+  } catch (error) {
+    throw new Error(`Failed to push: ${redactError(error, remote.token)}`);
   }
 }

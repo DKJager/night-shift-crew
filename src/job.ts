@@ -29,7 +29,7 @@ import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.j
 import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
 import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
-import { findPullRequest, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
+import { findPullRequest, githubConfigFrom, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
 import { getQualityGateDetails, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
 import { parseModelJson } from './model-json.js';
@@ -198,12 +198,7 @@ export function settleJob(facts: SettlementFacts): JobResult {
 
 function defaultDependencies(config: Config, input: JobInput, options: JobOptions): JobDependencies {
   const directory = options.checkpointDir ?? getRunDir(input.runId);
-  const githubConfig = {
-    githubOwner: config.githubOwner,
-    githubRepo: config.githubRepo,
-    githubToken: config.githubToken,
-    ...(config.githubApiUrl === undefined ? {} : { githubApiUrl: config.githubApiUrl }),
-  };
+  const githubConfig = githubConfigFrom(config);
   return {
     repositoryDir: options.repositoryDir ?? process.cwd(),
     worktreeDir: options.worktreeDir ?? path.join(directory, 'worktrees', input.issueKey),
@@ -224,12 +219,9 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     getDiff,
     branchExistsOnOrigin,
     getCommitSha,
-    updatePullRequest: (prNumber, title, body, timeoutMs) => updatePullRequest(prNumber, title, body, timeoutMs, {
-      githubOwner: config.githubOwner, githubRepo: config.githubRepo, githubToken: config.githubToken,
-      ...(config.githubApiUrl === undefined ? {} : { githubApiUrl: config.githubApiUrl }),
-    }),
+    updatePullRequest: (prNumber, title, body, timeoutMs) => updatePullRequest(prNumber, title, body, timeoutMs, githubConfig),
     commit,
-    push,
+    push: (branch, timeoutMs, cwd) => push(branch, timeoutMs, cwd, githubConfig),
     findPullRequest: (branch, timeoutMs) => findPullRequest(branch, timeoutMs, githubConfig),
     openPullRequest: (branch, title, body, timeoutMs, baseBranch) => openPullRequest(branch, title, body, timeoutMs, baseBranch, githubConfig),
     mergePullRequest: (prNumber, timeoutMs) => mergePullRequest(prNumber, timeoutMs, githubConfig),

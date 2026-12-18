@@ -2,7 +2,7 @@ import path from 'node:path';
 import { appendJsonlLine, readJsonFile, writeJsonFile } from './store.js';
 import { logEvent } from './nightlog.js';
 import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from './git.js';
-import { findPullRequest, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
+import { findPullRequest, githubConfigFrom, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
 import { getQualityGateDetails, type QualityGateDetails } from './sonar.js';
 import type { Config } from './config.js';
 import type { LedgerEntry } from './report.js';
@@ -44,12 +44,13 @@ export function initialNightlyState(branch: string): NightlyState {
 }
 
 export function defaultNightlyDependencies(config: Config, runId: string, options: { runsDir: string; now?: () => Date; repositoryDir?: string }): NightlyDependencies {
-  const github = { githubOwner: config.githubOwner, githubRepo: config.githubRepo, githubToken: config.githubToken };
+  const github = githubConfigFrom(config);
   const sonar = { sonarHost: config.sonarHost, sonarToken: config.sonarToken };
   const ledgerPath = path.join(options.runsDir, runId, 'ledger.jsonl');
   const now = options.now ?? (() => new Date());
   return {
-    repositoryDir: options.repositoryDir ?? process.cwd(), localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha, push,
+    repositoryDir: options.repositoryDir ?? process.cwd(), localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha,
+    push: (branch, timeoutMs, cwd) => push(branch, timeoutMs, cwd, github),
     findPullRequest: (branch, timeout) => findPullRequest(branch, timeout, github),
     openPullRequest: (branch, title, body, timeout, base) => openPullRequest(branch, title, body, timeout, base, github),
     updatePullRequest: (number, title, body, timeout) => updatePullRequest(number, title, body, timeout, github),

@@ -98,6 +98,32 @@ npm ci
 
 3. Ensure the target repository defines `npm test`. If its fresh worktree needs dependencies installed first, set `PREPARE_COMMAND` (for example, `npm ci`).
 
+### GitHub App authentication
+
+`GITHUB_TOKEN` remains supported. To use a GitHub App instead, remove or unset `GITHUB_TOKEN` and set all three of:
+
+```bash
+GITHUB_APP_ID=123456
+GITHUB_APP_INSTALLATION_ID=12345678
+GITHUB_APP_KEY_FILE=/secure/path/to/private-key.pem
+```
+
+Create a GitHub App with exactly these repository permissions:
+
+- **Contents: Read and write** — push fix and nightly branches.
+- **Pull requests: Read and write** — find, open, update, and merge pull requests.
+- **Metadata: Read-only** — read repository metadata.
+
+Install the App on the target repository, then use its App ID and installation ID. Download its private key as PEM and set `GITHUB_APP_KEY_FILE` to that file's path. The key file's contents are never logged or copied. The crew signs a short-lived RS256 assertion, exchanges it for an installation token, caches that token, and refreshes it five minutes before its reported expiry. API requests and authenticated HTTPS pushes use the current token; pushes use `x-access-token` as the username and do not save the credential in git configuration.
+
+Verify the repository connection and App authentication with:
+
+```bash
+npm run github-check
+```
+
+This command needs only the GitHub authentication, owner, and repository settings. It mints an installation token when App authentication is configured and prints only the repository full name, default branch, open pull request count, and token expiry time. It never prints the token or private key. With `GITHUB_TOKEN`, the expiry line says it is not applicable.
+
 ## How a judge can test this in five minutes
 
 With Node.js >= 22.18, npm, and git installed, run these commands from the project root:

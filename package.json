@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "chaos": "node --import tsx src/chaos.ts",
     "exam": "node --import tsx src/exam.ts",
+    "github-check": "node --import tsx src/github-check.ts",
     "start": "node --import tsx src/cli.ts"
   },
   "keywords": [],

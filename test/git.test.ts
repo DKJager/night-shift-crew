@@ -129,6 +129,40 @@ test('commit should execute git add and git commit commands', async () => {
   ]);
 });
 
+test('an App-authenticated HTTPS push uses the current installation token without persisting or logging it', async (context) => {
+  const auth = await import('../src/github-auth.js');
+  auth.setGitHubTokenProviderOptions({
+    fetch: (async () => ({ ok: true, json: async () => ({ token: 'test-secret-token', expires_at: '2026-04-03T01:00:00Z' }) })) as unknown as typeof fetch,
+    signJwt: () => 'test-jwt',
+    readKeyFile: async () => 'test-key-not-used-by-injected-signer',
+  });
+  context.after(() => { auth.setGitHubTokenProviderOptions({}); });
+  const executed: Array<{ command: string; args: string[]; options: object }> = [];
+  setExecFileImplementation((async (command: string, args: string[], options: object) => {
+    executed.push({ command, args, options });
+    if (args[0] === 'remote') return { stdout: 'https://github.com/owner/repo.git\n', stderr: '' };
+    throw new Error(`Git rejected ${args[1]}`);
+  }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
+  await rejects(
+    () => push('crew/S123', 60000, '/repo', { githubOwner: 'owner', githubRepo: 'repo', githubToken: undefined, githubAppId: '123', githubAppInstallationId: '456', githubAppKeyFile: '/test-only/key.pem' }),
+    /Failed to push: Git rejected -u/,
+  );
+  equal(executed.some((entry) => entry.args[0] === 'config'), false, 'push never persists credentials in git config');
+  equal(executed[0]?.args.join(' '), 'remote get-url origin');
+  equal(executed[1]?.args[0], 'push');
+  equal(executed[1]?.args[1], '-u');
+  const pushUrl = new URL(executed[1]?.args[2] as string);
+  equal(pushUrl.username, 'x-access-token');
+  equal(pushUrl.password, 'test-secret-token');
+  equal(pushUrl.host, 'github.com');
+  equal(pushUrl.pathname, '/owner/repo.git');
+  deepEqual(executed[1]?.args.slice(3), ['crew/S123']);
+  const pushEnvironment = (executed[1]?.options as { env?: Record<string, string> }).env;
+  equal(pushEnvironment?.GIT_CONFIG_KEY_0, 'credential.helper');
+  equal(pushEnvironment?.GIT_CONFIG_VALUE_0, '');
+  equal(pushEnvironment?.GIT_TERMINAL_PROMPT, '0');
+});
+
 test('push should execute git push command', async () => {
   let executedCommand: any = null;
   
