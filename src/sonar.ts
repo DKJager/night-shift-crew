@@ -67,7 +67,7 @@ export async function searchIssues(projectKey: string, timeoutMs: number = 30_00
   for (let offset = 0; offset < API_RESULT_LIMIT; offset += PAGE_SIZE) {
     const url = new URL('/api/issues/search', sonarHost);
     url.searchParams.set('componentKeys', projectKey);
-    url.searchParams.set('statuses', 'OPEN');
+    url.searchParams.set('statuses', 'OPEN,CONFIRMED');
     url.searchParams.set('ps', String(PAGE_SIZE));
     url.searchParams.set('p', String(Math.floor(offset / PAGE_SIZE) + 1));
     const data = record(await request(url, sonarToken, timeoutMs));

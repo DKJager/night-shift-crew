@@ -3,6 +3,7 @@ import type { GitHubConfig } from './github.js';
 export interface Config {
   sonarHost: string;
   sonarToken: string;
+  sonarProjectKey: string;
   githubToken: string | undefined;
   githubAppId?: string;
   githubAppInstallationId?: string;
@@ -118,12 +119,15 @@ export function loadConfig(mode: 'shift' | 'reviewer-exam' | 'github-check' = 's
     return config;
   }
   if (mode === 'github-check') return loadGitHubConfig();
+  const githubOwner = requiredString(errors, 'GITHUB_OWNER');
+  const githubRepo = requiredString(errors, 'GITHUB_REPO');
   const config: Config = {
     sonarHost: requiredUrl(errors, 'SONAR_HOST'),
     sonarToken: optionalString('SONAR_TOKEN') ?? '',
+    sonarProjectKey: process.env.SONAR_PROJECT_KEY?.trim() || `${githubOwner}_${githubRepo}`,
     ...githubAuthentication(errors),
-    githubOwner: requiredString(errors, 'GITHUB_OWNER'),
-    githubRepo: requiredString(errors, 'GITHUB_REPO'),
+    githubOwner,
+    githubRepo,
     baseBranch: requiredString(errors, 'BASE_BRANCH'),
     ...(process.env.GITHUB_API_URL === undefined ? {} : { githubApiUrl: requiredUrl(errors, 'GITHUB_API_URL') }),
     omegaApiKey: requiredString(errors, 'OMEGA_API_KEY'),

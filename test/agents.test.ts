@@ -8,7 +8,7 @@ import {
 } from '../src/agents.js';
 
 const config: Config = {
-  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token',
+  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', sonarProjectKey: 'owner_repo',
   githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo', baseBranch: 'master',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',

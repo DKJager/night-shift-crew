@@ -42,7 +42,7 @@ test('searchIssues should fetch issues from SonarQube API', async () => {
   ];
   
   const mockFetch = async (url: string, options: any) => {
-    equal(url, 'https://sonarqube.example.com/api/issues/search?componentKeys=test-project&statuses=OPEN&ps=500&p=1');
+    equal(url, 'https://sonarqube.example.com/api/issues/search?componentKeys=test-project&statuses=OPEN%2CCONFIRMED&ps=500&p=1');
     equal(options.headers['Authorization'], 'Bearer test-token');
     return {
       ok: true,

@@ -139,6 +139,8 @@ npm run chaos -- --quick
 
 ## Running
 
+The Night Shift Crew must be started from inside a clone of the target repository that will receive the fixes. The crew operates on the target repository directly, creating branches and pull requests within it.
+
 Start a night shift:
 ```bash
 npm start

@@ -44,7 +44,7 @@ const input: JobInput = {
   issueKey: 'S123', runId: 'crash-test', file: 'src/example.ts', instruction: 'Fix the one reported issue.',
 };
 const config: Config = {
-  sonarHost: 'https://sonar.example.test', sonarToken: 'test-sonar-token',
+  sonarHost: 'https://sonar.example.test', sonarToken: 'test-sonar-token', sonarProjectKey: 'owner_repository',
   githubToken: 'test-github-token', githubOwner: 'owner', githubRepo: 'repository', baseBranch: 'master',
   omegaApiKey: 'test-model-key', omegaModelEndpoint: 'https://models.example.test/v1',
   scoutModel: 'scout-model', fixerModel: 'fixer-model', reviewerModel: 'reviewer-model', reporterModel: 'reporter-model',

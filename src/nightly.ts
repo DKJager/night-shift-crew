@@ -141,7 +141,7 @@ export class Nightly {
         await this.deps.record({ kind: 'quality_budget', outcome: 'not_ready', reason: 'Nightly pull request has not been opened; no nightly gate is available before the first fix.' });
         return true;
       }
-      const gate = await this.deps.getQualityGate(this.config.githubRepo, this.state.prNumber, 30_000);
+      const gate = await this.deps.getQualityGate(this.config.sonarProjectKey, this.state.prNumber, 30_000);
       await this.deps.record({ kind: 'gate', outcome: gate.status, location: 'nightly', reason: JSON.stringify(gate.conditions) });
       const failing = gate.conditions.filter((condition) => condition.status !== 'OK');
       if (gate.status === 'OK' && failing.length === 0) return true;

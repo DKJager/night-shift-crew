@@ -262,7 +262,7 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
     await deps.nightly.restoreAccepted(await readJsonlFile<LedgerEntry>(path.join(runsDirectory(mutableOptions), runId, 'ledger.jsonl')));
     await resumePending(config, mutableOptions, deps);
     if (!resumeOnly && deps.nightly.snapshot.acceptedFixes - deps.nightly.snapshot.publishedAcceptedFixes >= 3) await deps.nightly.publish();
-    if (!resumeOnly) await nightLoop(config, mutableOptions, deps, deadline);
+    if (!resumeOnly) await nightLoop(config, runId, mutableOptions, deps, deadline);
     await deps.nightly.publish();
     const finishedAt = deps.now().toISOString();
     await record(runId, { kind: 'shift', outcome: 'finished' });
@@ -280,12 +280,26 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
   }
 }
 
-async function nightLoop(config: Config, options: CrewOptions, deps: CrewDependencies, deadline: number): Promise<void> {
+async function nightLoop(config: Config, runId: string, options: CrewOptions, deps: CrewDependencies, deadline: number): Promise<void> {
   const completed = new Set<string>();
+  let consecutiveZeroScans = 0;
   while (deps.now().getTime() < deadline) {
     if (!await deps.nightly.budget()) return;
-    const issues = await deps.searchIssues(config.githubRepo);
+    const issues = await deps.searchIssues(config.sonarProjectKey);
+    await deps.log(runId, null, 'scan', `Found ${issues.length} issues for project ${config.sonarProjectKey}.`);
+    
+    // Track consecutive zero scans
+    if (issues.length === 0) {
+      consecutiveZeroScans++;
+      if (consecutiveZeroScans >= 3) {
+        await deps.log(runId, null, 'scan', `WARNING: Found zero issues ${consecutiveZeroScans} times in a row for project ${config.sonarProjectKey}.`);
+      }
+    } else {
+      consecutiveZeroScans = 0; // Reset counter when issues are found
+    }
+    
     const jobs = (await deps.scout(issues, config)).filter((job) => !completed.has(job.issueKey));
+    await deps.log(runId, null, 'scan', `Selected ${jobs.length} jobs from ${issues.length} issues.`);
     if (jobs.length === 0) {
       await deps.sleep(deps.rescanIntervalMs);
       continue;

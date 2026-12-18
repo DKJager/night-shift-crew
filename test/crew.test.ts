@@ -13,7 +13,7 @@ import type { LedgerEntry } from '../src/report.js';
 import type { SonarIssue } from '../src/sonar.js';
 
 const config: Config = {
-  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo', baseBranch: 'master',
+  sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', sonarProjectKey: 'owner_repo', githubToken: 'github-token', githubOwner: 'owner', githubRepo: 'repo', baseBranch: 'master',
   omegaApiKey: 'model-key', omegaModelEndpoint: 'https://models.example.test/v1', scoutModel: 'scout', fixerModel: 'fixer', reviewerModel: 'reviewer', reporterModel: 'reporter',
   fixerModelMaker: 'OpenAI', reviewerModelMaker: 'Anthropic', prepareTimeoutMs: 5000, maxHours: 1, maxFilesPerChange: 2, maxLinesPerChange: 10,
 };
@@ -163,7 +163,7 @@ test('job failures are recorded with their reason and stop the shift honestly', 
   try {
     const { calls, recorded, dependencies } = harness({ runJob: async () => { throw new Error('worker unavailable'); } });
     await rejects(runNightShift(config, options(directory, dependencies)), /worker unavailable/);
-    deepEqual(calls.find((call) => call.name === 'searchIssues')?.args, [config.githubRepo]);
+    deepEqual(calls.find((call) => call.name === 'searchIssues')?.args, [config.sonarProjectKey]);
     deepEqual(calls.find((call) => call.name === 'scout')?.args, [[issue], config]);
     equal(recorded.some((entry) => entry.kind === 'job' && entry.outcome === 'failed' && entry.reason === 'worker unavailable'), true);
     equal(recorded.some((entry) => entry.kind === 'crash' && entry.reason === 'worker unavailable'), true);
