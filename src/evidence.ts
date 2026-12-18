@@ -35,6 +35,7 @@ export interface EvidenceBundle {
   };
   commitSha: string | null;
   diff: DiffEvidence | null;
+  changedFiles: string[] | null;
   tests: TestEvidence;
   pullRequest: PullRequestEvidence;
   qualityGate: {
@@ -63,6 +64,7 @@ export function initialEvidence(input: { issueKey: string; rule?: string; messag
     tirion: { sessionId: null, summary: null },
     commitSha: null,
     diff: null,
+    changedFiles: null,
     tests: { command: 'npm test', prepareCommand: null, passed: false, detail: 'Not run.' },
     pullRequest: { number: null, url: null, head: `crew/${input.issueKey}`, base: baseBranch },
     qualityGate: { status: null, readAt: null },
@@ -91,12 +93,14 @@ export function reviewEvidence(review: ReviewDecision, valid: boolean): Pick<Evi
 
 export function evidenceSummary(bundle: EvidenceBundle): string {
   const value = (input: string | number | null): string => input === null ? 'Not available' : String(input);
+  const changedFilesInfo = bundle.changedFiles?.length ? `Files: ${bundle.changedFiles.join(', ')}` : 'No files recorded';
   return [
     '## Night Shift Crew evidence',
     `- Issue: ${bundle.issue.key} — ${value(bundle.issue.rule)} — ${value(bundle.issue.message)}`,
     `- Tirion session: ${value(bundle.tirion.sessionId)}`,
     `- Commit: ${value(bundle.commitSha)}`,
     `- Diff: ${value(bundle.diff?.files ?? null)} files, ${value(bundle.diff?.changedLines ?? null)} changed lines`,
+    `- Changed files: ${changedFilesInfo}`,
     `- Tests: ${bundle.tests.command}; passed: ${bundle.tests.passed}; ${bundle.tests.detail}`,
     `- Pull request: ${value(bundle.pullRequest.number)} ${value(bundle.pullRequest.url)}`,
     `- SonarQube gate: ${value(bundle.qualityGate.status)}; read at ${value(bundle.qualityGate.readAt)}`,

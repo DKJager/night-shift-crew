@@ -156,8 +156,12 @@ export async function remoteBranchSha(branchName: string, timeoutMs: number = 10
 
 export async function commit(message: string, timeoutMs: number = 30000, cwd?: string): Promise<void> {
   try {
-    await execFileImpl('git', ['add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
-    await execFileImpl('git', ['commit', '-m', message], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    // Set git user identity if environment variables are provided
+    const gitName = process.env.NIGHT_SHIFT_GIT_NAME ?? 'Night Shift Crew';
+    const gitEmail = process.env.NIGHT_SHIFT_GIT_EMAIL ?? 'night-shift-crew@users.noreply.github.com';
+    
+    await execFileImpl('git', ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'add', '-A'], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
+    await execFileImpl('git', ['-c', `user.name=${gitName}`, '-c', `user.email=${gitEmail}`, 'commit', '-m', message], { timeout: timeoutMs, ...(cwd === undefined ? {} : { cwd }) });
   } catch (error) {
     throw new Error(`Failed to commit: ${error instanceof Error ? error.message : String(error)}`);
   }

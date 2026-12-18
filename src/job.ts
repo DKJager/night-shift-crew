@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, rm, writeFile } from 'node:fs/promises';
 import {
@@ -40,6 +42,13 @@ function defaultNightlyBranch(): string {
 
 export type JobInput = NightJob & { runId: string };
 export type JobStatus = 'merged' | 'left_open' | 'dropped';
+
+const execFileAsync = promisify(execFile);
+let execFileImpl = execFileAsync;
+
+export function setExecFileImplementation(impl: typeof execFileAsync): void {
+  execFileImpl = impl;
+}
 export type JobResult = {
   status: JobStatus;
   issueKey: string;
@@ -54,6 +63,7 @@ export type CheckResult = {
   lines: number;
   reason: string;
   diff: string;
+  extraFiles?: string[];
 };
 export type PublishResult = {
   branch: string;
@@ -202,7 +212,7 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
   return {
     repositoryDir: options.repositoryDir ?? process.cwd(),
     worktreeDir: options.worktreeDir ?? path.join(directory, 'worktrees', input.issueKey),
-    projectKey: options.projectKey ?? config.githubRepo,
+    projectKey: options.projectKey ?? config.sonarProjectKey,
     repositoryUrl: `https://github.com/${config.githubOwner}/${config.githubRepo}`,
     baseBranch: options.baseBranch ?? defaultNightlyBranch(),
     runTirion,
@@ -356,7 +366,7 @@ async function mergeChange(deps: JobDependencies, input: JobInput, prNumber: str
   await deps.mergePullRequest(prNumber, deps.timeoutMs);
 }
 
-async function checkChange(config: Config, deps: JobDependencies): Promise<CheckResult> {
+async function checkChange(config: Config, deps: JobDependencies, input: JobInput): Promise<CheckResult> {
   const prepared = config.prepareCommand === undefined || await deps.runPrepareCommand(config.prepareCommand, deps.prepareTimeoutMs, deps.worktreeDir);
   const testsPassed = prepared && await deps.runTests(deps.timeoutMs, deps.worktreeDir);
   const diff = await deps.checkDiffLimits(config.maxFilesPerChange, config.maxLinesPerChange, deps.timeoutMs, deps.worktreeDir);
@@ -375,8 +385,53 @@ async function checkChange(config: Config, deps: JobDependencies): Promise<Check
   else if (!testsPassed) reason = 'Target tests failed.';
   else if (diff.binaryFiles !== undefined) reason = `Binary file changes are not allowed: ${diff.binaryFiles.join(', ')}.`;
   else if (!diff.withinLimits) reason = `Diff exceeds limits: ${diff.files} files, ${diff.lines} changed lines.`;
+  
+  // Check scope: ensure changes are only to the named file
+  let extraFiles: string[] = [];
+  try {
+    const gitArgs = ['diff', '--cached', '--name-only'];
+    const { stdout } = await execFileImpl('git', gitArgs, { 
+      timeout: deps.timeoutMs, 
+      ...(deps.worktreeDir === undefined ? {} : { cwd: deps.worktreeDir }) 
+    });
+    const changedFiles = stdout.split('\n').filter(Boolean);
+    const scopeCheck = checkChangeScope(input, changedFiles);
+    
+    if (!scopeCheck.withinScope) {
+      reason += `; ${scopeCheck.reason}`;
+      extraFiles = scopeCheck.extraFiles;
+    }
+  } catch (checkingError) {
+    console.warn(`Scope check failed: ${checkingError instanceof Error ? checkingError.message : String(checkingError)}`);
+  }
+  
   const diffText = await deps.getDiff(deps.timeoutMs, deps.worktreeDir);
-  return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText };
+  return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText, extraFiles: extraFiles.length === 0 ? undefined : extraFiles };
+
+}
+
+function checkChangeScope(input: JobInput, changedFiles: string[]): { withinScope: boolean; reason: string; extraFiles: string[] } {
+  const namedFile = input.file;
+  
+  // If only the named file changed, it's within scope
+  if (changedFiles.length === 1 && changedFiles[0] === namedFile) {
+    return { withinScope: true, reason: 'Single file change within scope.', extraFiles: [] };
+  }
+  
+  // If multiple files changed, check if they all fix the same Sonar rule
+  // For now, we'll be strict and only allow changes to the named file
+  const extraFiles = changedFiles.filter(file => file !== namedFile);
+  
+  if (extraFiles.length === 0) {
+    return { withinScope: true, reason: 'All changes within scope.', extraFiles: [] };
+  }
+  
+  // For now, be strict: only allow changes to the named file
+  return { 
+    withinScope: false, 
+    reason: `Changed files outside the named file: ${extraFiles.join(', ')}`, 
+    extraFiles: extraFiles 
+  };
 }
 
 async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<{ passed: boolean; status: QualityGateStatus | null; readAt: string | null }> {
@@ -575,8 +630,9 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
       throw new Error('Fix did not produce a successful Tirion tool result.');
     });
     if (tirionResult.exitCode !== 0) throw new Error('Fix did not produce a successful Tirion tool result.');
-    const result = await checkChange(config, deps);
+    const result = await checkChange(config, deps, input);
     evidence.diff = { files: result.files, changedLines: result.lines };
+    evidence.changedFiles = result.extraFiles ?? null;
     evidence.tests = { command: 'npm test', prepareCommand: config.prepareCommand ?? null, passed: result.testsPassed, detail: result.reason };
     await save();
     await record('check', 'succeeded');

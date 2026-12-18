@@ -118,12 +118,12 @@ test('commit should execute git add and git commit commands', async () => {
   deepEqual(executedCommands, [
     {
       command: 'git',
-      args: ['add', '-A'],
+      args: ['-c', 'user.name=Night Shift Crew', '-c', 'user.email=night-shift-crew@users.noreply.github.com', 'add', '-A'],
       options: { timeout: 30000 }
     },
     {
       command: 'git',
-      args: ['commit', '-m', 'Test commit message'],
+      args: ['-c', 'user.name=Night Shift Crew', '-c', 'user.email=night-shift-crew@users.noreply.github.com', 'commit', '-m', 'Test commit message'],
       options: { timeout: 30000 }
     }
   ]);
