@@ -158,16 +158,34 @@ test('resume-only runs recovery before finishing, never scouts, and writes times
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test('job failures are recorded with their reason and stop the shift honestly', async () => {
+test('job failures are now recorded as dropped jobs and the shift continues', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'crew-failure-'));
   try {
-    const { calls, recorded, dependencies } = harness({ runJob: async () => { throw new Error('worker unavailable'); } });
-    await rejects(runNightShift(config, options(directory, dependencies)), /worker unavailable/);
-    deepEqual(calls.find((call) => call.name === 'searchIssues')?.args, [config.sonarProjectKey]);
-    deepEqual(calls.find((call) => call.name === 'scout')?.args, [[issue], config]);
-    equal(recorded.some((entry) => entry.kind === 'job' && entry.outcome === 'failed' && entry.reason === 'worker unavailable'), true);
-    equal(recorded.some((entry) => entry.kind === 'crash' && entry.reason === 'worker unavailable'), true);
-    equal((await currentShift(options(directory, dependencies)))?.status, 'failed');
+    let jobAttempts = 0;
+    const { calls, recorded, dependencies } = harness({ 
+      searchIssues: async () => [
+        issue,
+        { ...issue, key: 'S2', rule: 'ts:S2', component: 'repo:src/b.ts' },
+      ],
+      scout: async () => [
+        { issueKey: 'S1', file: 'src/a.ts', instruction: 'Fix A.' },
+        { issueKey: 'S2', file: 'src/b.ts', instruction: 'Fix B.' },
+      ],
+      runJob: async (...args) => {
+        calls.push({ name: 'runJob', args });
+        jobAttempts++;
+        dependencies.now = () => new Date('2026-04-02T01:00:00.000Z');
+        if (jobAttempts === 1) {
+          return { result: { status: 'dropped' as const, issueKey: 'S1', branch: 'crew/S1', reason: 'worker unavailable' }, resumed: false };
+        }
+        return { ...result, result: { ...result.result, issueKey: 'S2' }, resumed: false };
+      }
+    }, directory);
+    await runNightShift(config, options(directory, dependencies));
+    equal(calls.filter((call) => call.name === 'runJob').length, 2, 'Two jobs were attempted');
+    equal(recorded.some((entry) => entry.kind === 'job' && entry.outcome === 'dropped' && entry.reason === 'worker unavailable'), true, 'First job was dropped due to worker unavailable');
+    equal(recorded.some((entry) => entry.kind === 'job' && entry.outcome === 'left_open' && entry.issueKey === 'S2'), true, 'Second job completed and was left open');
+    equal((await currentShift(options(directory, dependencies)))?.status, 'finished', 'Shift finished successfully despite a dropped job');
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

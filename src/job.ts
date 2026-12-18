@@ -866,57 +866,85 @@ export async function runJob(config: Config, input: JobInput, options: JobOption
   const effectsPath = options.effectsPath ?? path.join(directory, 'effects.jsonl');
   await mkdir(directory, { recursive: true });
   let saved: JobCheckpoint | undefined;
-  try { saved = await readJsonFile<JobCheckpoint>(checkpointPath(input.issueKey, directory)); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(`Cannot resume job checkpoint: ${errorText(error)}`);
-  }
   let completed: JobResult | undefined;
+  try { saved = await readJsonFile<JobCheckpoint>(checkpointPath(input.issueKey, directory)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      // Convert checkpoint read failures to dropped job results instead of throwing
+      const result = { status: 'dropped' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), reason: `Cannot resume job checkpoint: ${errorText(error)}` };
+      return { result, resumed: false };
+    }
+  }
+  
+  // Check if this job has already failed twice on resume
+  if (saved !== undefined && saved.result !== undefined && saved.result.status === 'dropped') {
+    const result = { ...saved.result, reason: 'Failed twice; skipped' };
+    return { result, resumed: true };
+  }
+  
   if (saved !== undefined) {
-    if (JSON.stringify(saved.input) !== JSON.stringify(input)) throw new Error('Checkpoint input does not match this job.');
+    if (JSON.stringify(saved.input) !== JSON.stringify(input)) {
+      const result = { status: 'dropped' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), reason: 'Checkpoint input does not match this job.' };
+      return { result, resumed: false };
+    }
     completed = finalResult(saved);
   }
-  const evidence = await readEvidence(directory, input, options.baseBranch ?? defaultNightlyBranch(), config.reviewerModel, config.reviewerModelMaker);
-  if (saved !== undefined) evidence.checkpoints[checkpointEvidenceKey(saved.checkpoint)] ??= saved.checkpoint.createdAt;
-  const deps = defaultDependencies(config, input, options);
-  evidence.pullRequest.base = deps.baseBranch;
-  await saveEvidence(directory, evidence);
-  const observeEffect = options.onEffect ?? (async () => {});
-  const observeExecuted = options.onEffectExecuted ?? (async () => {});
-  if (completed !== undefined) {
-    await refreshEvidencePr(deps, input, effectsPath, evidence, completed, observeEffect, observeExecuted);
-    return { result: completed, resumed: true };
-  }
-  const tools = createJobTools({
-    config, input, deps, record: effectRecorder(effectsPath, input, observeEffect), evidence,
-    effect: durableOutsideEffect(effectsPath, input, observeEffect, observeExecuted), effectsPath,
-  }, options.providers);
-  const workflow = defineJobWorkflow(tools);
-  const providers = options.providers ?? tools.agents.providers;
-  const journal = new FileOmegaDurableTaskJournalStore(path.join(directory, `${input.issueKey}.tool-journal.json`));
-  let workflowRunId = saved?.workflowRunId;
-  const runner = runnerFor(tools, providers, journal, `night-shift-job:${input.runId}:${input.issueKey}`, async (event) => {
-    workflowRunId ??= event.workflowRunId;
-    await saveCheckpoint(directory, input.issueKey, input, event, undefined, options.onCheckpoint);
-    if (event.kind === 'workflow.step.started' || event.kind === 'workflow.step.finished') {
-      await logEvent(input.runId, input.issueKey, event.nodeId ?? 'workflow', event.kind);
+  
+  try {
+    const evidence = await readEvidence(directory, input, options.baseBranch ?? defaultNightlyBranch(), config.reviewerModel, config.reviewerModelMaker);
+    if (saved !== undefined) evidence.checkpoints[checkpointEvidenceKey(saved.checkpoint)] ??= saved.checkpoint.createdAt;
+    const deps = defaultDependencies(config, input, options);
+    evidence.pullRequest.base = deps.baseBranch;
+    await saveEvidence(directory, evidence);
+    const observeEffect = options.onEffect ?? (async () => {});
+    const observeExecuted = options.onEffectExecuted ?? (async () => {});
+    if (completed !== undefined) {
+      await refreshEvidencePr(deps, input, effectsPath, evidence, completed, observeEffect, observeExecuted);
+      return { result: completed, resumed: true };
     }
-  });
-  const run = saved === undefined
-    ? await runner.run(workflow, { input: { ...input, branch } })
-    : await runner.resume(workflow, { input: saved.checkpoint.state.input }, { checkpoint: saved.checkpoint, ...(saved.workflowRunId === undefined ? {} : { runId: saved.workflowRunId }) });
-  if (run.status !== 'succeeded') {
-    const failed = run.steps.filter((step) => step.status === 'failed').map((step) => `${step.nodeId}: ${step.error ?? ''}`).join('; ');
-    throw new Error(`Job workflow did not finish: ${run.status} ${run.statusReason ?? ''} ${failed}`);
+    const tools = createJobTools({
+      config, input, deps, record: effectRecorder(effectsPath, input, observeEffect), evidence,
+      effect: durableOutsideEffect(effectsPath, input, observeEffect, observeExecuted), effectsPath,
+    }, options.providers);
+    const workflow = defineJobWorkflow(tools);
+    const providers = options.providers ?? tools.agents.providers;
+    const journal = new FileOmegaDurableTaskJournalStore(path.join(directory, `${input.issueKey}.tool-journal.json`));
+    let workflowRunId = saved?.workflowRunId;
+    const runner = runnerFor(tools, providers, journal, `night-shift-job:${input.runId}:${input.issueKey}`, async (event) => {
+      workflowRunId ??= event.workflowRunId;
+      await saveCheckpoint(directory, input.issueKey, input, event, undefined, options.onCheckpoint);
+      if (event.kind === 'workflow.step.started' || event.kind === 'workflow.step.finished') {
+        await logEvent(input.runId, input.issueKey, event.nodeId ?? 'workflow', event.kind);
+      }
+    });
+    const run = saved === undefined
+      ? await runner.run(workflow, { input: { ...input, branch } })
+      : await runner.resume(workflow, { input: saved.checkpoint.state.input }, { checkpoint: saved.checkpoint, ...(saved.workflowRunId === undefined ? {} : { runId: saved.workflowRunId }) });
+    
+    if (run.status !== 'succeeded') {
+      const failed = run.steps.filter((step) => step.status === 'failed').map((step) => `${step.nodeId}: ${step.error ?? ''}`).join('; ');
+      const result = { status: 'dropped' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), reason: `Job workflow did not finish: ${run.status} ${run.statusReason ?? ''} ${failed}` };
+      return { result, resumed: saved !== undefined };
+    }
+    
+    const result = readJobResult(run.output);
+    const checkpoint = run.checkpoints.at(-1);
+    if (checkpoint === undefined || workflowRunId === undefined) {
+      const result = { status: 'dropped' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), reason: 'Job finished without a durable checkpoint.' };
+      return { result, resumed: saved !== undefined };
+    }
+    for (const item of run.checkpoints) evidence.checkpoints[checkpointEvidenceKey(item)] = item.createdAt;
+    await writeJsonFile(checkpointPath(input.issueKey, directory), {
+      version: 1, jobId: input.issueKey, input, workflowRunId, checkpoint, timestamp: new Date().toISOString(), result,
+    } satisfies JobCheckpoint);
+    await saveEvidence(directory, evidence);
+    await refreshEvidencePr(deps, input, effectsPath, evidence, result, observeEffect, observeExecuted);
+    return { result, resumed: saved !== undefined, run };
+  } catch (error) {
+    // Any error inside the job execution should result in a dropped job, not a failed shift
+    const reason = error instanceof Error ? error.message : String(error);
+    const result = { status: 'dropped' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), reason: `Job execution error: ${reason}` };
+    return { result, resumed: saved !== undefined };
   }
-  const result = readJobResult(run.output);
-  const checkpoint = run.checkpoints.at(-1);
-  if (checkpoint === undefined || workflowRunId === undefined) throw new Error('Job finished without a durable checkpoint.');
-  for (const item of run.checkpoints) evidence.checkpoints[checkpointEvidenceKey(item)] = item.createdAt;
-  await writeJsonFile(checkpointPath(input.issueKey, directory), {
-    version: 1, jobId: input.issueKey, input, workflowRunId, checkpoint, timestamp: new Date().toISOString(), result,
-  } satisfies JobCheckpoint);
-  await saveEvidence(directory, evidence);
-  await refreshEvidencePr(deps, input, effectsPath, evidence, result, observeEffect, observeExecuted);
-  return { result, resumed: saved !== undefined, run };
 }
 
 async function refreshEvidencePr(

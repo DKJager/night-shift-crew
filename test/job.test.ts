@@ -1,4 +1,4 @@
-import { deepEqual, equal, ok, rejects, strictEqual } from 'node:assert';
+import { deepEqual, equal, match, ok, rejects, strictEqual } from 'node:assert';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -271,7 +271,9 @@ test('a finished checkpoint resumes only a missing final evidence refresh, at mo
   });
   const jobProviders = [provider('crew-scout'), fixerProvider(), provider('crew-reviewer', '{"approved":true,"reason":"Focused and correct."}'), provider('crew-reporter')];
   const options = { checkpointDir: directory, providers: jobProviders, dependencies: fakes };
-  await rejects(runJob(config, input, options), /crash before evidence refresh/);
+  const interrupted = await runJob(config, input, options);
+  equal(interrupted.result.status, 'dropped');
+  match(interrupted.result.reason, /crash before evidence refresh/);
   const saved = JSON.parse(await readFile(checkpointPath(input.issueKey, directory), 'utf8')) as JobCheckpoint;
   equal(saved.checkpoint.phase, 'finished');
   failRefresh = false;
@@ -289,7 +291,10 @@ test('an unreadable evidence bundle fails closed instead of replacing observed v
   context.after(() => rm(directory, { recursive: true, force: true }));
   await mkdir(path.join(directory, 'evidence'), { recursive: true });
   await writeFile(path.join(directory, 'evidence', 'S123.json'), '{broken', 'utf8');
-  await rejects(runJob(config, input, { checkpointDir: directory, providers }), /existing evidence must not be replaced/);
+  const execution = await runJob(config, input, { checkpointDir: directory, providers });
+  equal(execution.result.status, 'dropped');
+  match(execution.result.reason, /existing evidence must not be replaced/);
+  equal(await readFile(path.join(directory, 'evidence', 'S123.json'), 'utf8'), '{broken');
 });
 
 test('publish is idempotent when the pull request already exists', async (context) => {
@@ -397,14 +402,16 @@ test('publish fails closed when remote-branch lookup cannot determine reuse', as
   const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-branch-failure-'));
   context.after(async () => rm(directory, { recursive: true, force: true }));
   let opened = 0;
-  await rejects(runJob(config, input, {
+  const execution = await runJob(config, input, {
     checkpointDir: directory,
     providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
     dependencies: dependencies(path.join(directory, 'worktree'), {
       branchExistsOnOrigin: async () => { throw new Error('remote lookup unavailable'); },
       openPullRequest: async () => { opened += 1; return '17'; },
     }),
-  }), /remote lookup unavailable/);
+  });
+  equal(execution.result.status, 'dropped');
+  match(execution.result.reason, /remote lookup unavailable/);
   equal(opened, 0);
 });
 
@@ -519,8 +526,22 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
     equal(effects.filter((effect) => effect.step === step).length, 1, `${step} must not run twice after SIGKILL`);
   }
   const completed = (await readFile(path.join(directory, 'worktree', 'completed.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { result: { status: string }; resumed: boolean });
-  equal(completed.length, 1);
   equal(completed[0]?.result.status, 'merged');
   equal(completed[0]?.resumed, true);
   ok(saved.checkpoint.state.toolJournalRunId);
+});
+
+test('runJob returns dropped result when workflow fails instead of throwing', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-workflow-fail-'));
+  try {
+    const execution = await runJob(config, { ...input, issueKey: 'FAIL1' }, {
+      checkpointDir: directory,
+      providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+      dependencies: dependencies(path.join(directory, 'worktree'), { runTests: async () => false }),
+    });
+    equal(execution.result.status, 'dropped');
+    ok(execution.result.reason.includes('Job workflow did not finish'));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

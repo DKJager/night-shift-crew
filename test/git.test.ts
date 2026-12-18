@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import { deepEqual, equal, rejects } from 'node:assert';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { addWorktree, branchExistsOnOrigin, removeWorktree, getDiff, getDiffStats, commit, push, setExecFileImplementation } from '../src/git.js';
+
+test.afterEach(() => setExecFileImplementation(promisify(execFile)));
 
 // Store original env
 const originalEnv = process.env;
