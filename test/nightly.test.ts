@@ -161,6 +161,83 @@ test('REAL git on master: base movement is recorded and reported without rebasin
   }
 });
 
+test('NOT_READY and an empty nightly gate wait, then re-check and keep working when OK', async (context) => {
+  let time = Date.parse('2026-04-02T23:00:00.000Z');
+  let gate: 'NOT_READY' | 'OK' = 'NOT_READY';
+  let polls = 0;
+  const pending = await harness({
+    now: () => new Date(time),
+    findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' }, updated_at: '2026-04-02T22:45:00.000Z' }),
+    getQualityGate: async () => { polls += 1; return { status: gate, conditions: [], readAt: new Date(time).toISOString() }; },
+  });
+  context.after(() => rm(pending.directory, { recursive: true, force: true }));
+  await pending.nightly.prepare();
+  equal(pending.nightly.snapshot.prUpdatedAt, '2026-04-02T22:45:00.000Z');
+  equal(await pending.nightly.budget(), true);
+  equal(pending.entries.at(-1)?.kind, 'quality_budget');
+  equal(pending.entries.at(-1)?.outcome, 'waiting');
+  time += 10 * 60_000;
+  gate = 'OK';
+  equal(await pending.nightly.budget(), true);
+  equal(polls, 2, 'each call re-checks the real gate');
+  equal(pending.entries.some((entry) => entry.outcome === 'stopped'), false);
+});
+
+test('a not-ready nightly gate without conditions waits', async (context) => {
+  const pending = await harness({
+    findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' } }),
+    getQualityGate: async () => ({ status: 'NOT_READY', conditions: [], readAt: '2026-04-02T23:00:00.000Z' }),
+  });
+  context.after(() => rm(pending.directory, { recursive: true, force: true }));
+  await pending.nightly.prepare();
+  equal(await pending.nightly.budget(), true);
+  equal(pending.entries.at(-1)?.outcome, 'waiting');
+  equal(pending.nightly.snapshot.budgetStopReason, null);
+});
+
+test('ERROR with no conditions still stops the nightly budget immediately', async (context) => {
+  const failing = await harness({
+    findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' } }),
+    getQualityGate: async () => ({ status: 'ERROR', conditions: [], readAt: '2026-04-02T23:00:00.000Z' }),
+  });
+  context.after(() => rm(failing.directory, { recursive: true, force: true }));
+  await failing.nightly.prepare();
+  equal(await failing.nightly.budget(), false);
+  ok(failing.nightly.snapshot.budgetStopReason?.includes('gate ERROR'));
+});
+
+test('NOT_READY for 31 minutes after the nightly PR update stops with a clear reason', async (context) => {
+  let time = Date.parse('2026-04-02T23:00:00.000Z');
+  const pending = await harness({
+    now: () => new Date(time),
+    findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' } }),
+    getQualityGate: async () => ({ status: 'NOT_READY', conditions: [], readAt: new Date(time).toISOString() }),
+  });
+  context.after(() => rm(pending.directory, { recursive: true, force: true }));
+  await pending.nightly.prepare();
+  equal(await pending.nightly.budget(), true);
+  time += 31 * 60_000;
+  equal(await pending.nightly.budget(), false);
+  ok(pending.nightly.snapshot.budgetStopReason?.includes('NOT_READY'));
+  ok(pending.nightly.snapshot.budgetStopReason?.includes('30 minutes'));
+  ok(pending.nightly.snapshot.budgetStopReason?.includes('last updated'));
+  equal(pending.entries.filter((entry) => entry.kind === 'quality_budget' && entry.outcome === 'stopped').length, 1);
+});
+
+test('ERROR stops the nightly quality budget at once', async (context) => {
+  let polls = 0;
+  const failing = await harness({
+    findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' } }),
+    getQualityGate: async () => { polls += 1; return { status: 'ERROR', conditions: [{ metricKey: 'new_reliability_rating', status: 'ERROR', comparator: 'GT', errorThreshold: '1', actualValue: '3' }], readAt: '2026-04-02T23:00:00.000Z' }; },
+  });
+  context.after(() => rm(failing.directory, { recursive: true, force: true }));
+  await failing.nightly.prepare();
+  equal(await failing.nightly.budget(), false);
+  equal(polls, 1);
+  ok(failing.nightly.snapshot.budgetStopReason?.includes('gate ERROR'));
+  ok(failing.nightly.snapshot.budgetStopReason?.includes('new_reliability_rating=ERROR'));
+});
+
 test('quality budget stops on any non-OK nightly gate condition before another job', async (context) => {
   const pending = await harness();
   context.after(() => rm(pending.directory, { recursive: true, force: true }));
@@ -168,7 +245,7 @@ test('quality budget stops on any non-OK nightly gate condition before another j
   equal(pending.calls.some((call) => call.name === 'getQualityGate'), false, 'A not-yet-open nightly PR has no gate to poll.');
   const failing = await harness({
     findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' }, body: null }),
-    getQualityGate: async () => ({ status: 'OK', readAt: '2026-04-02T23:30:00.000Z', conditions: [{ metricKey: 'new_coverage', status: 'ERROR', comparator: 'LT', errorThreshold: '80', actualValue: '75' }] }),
+    getQualityGate: async () => ({ status: 'ERROR', readAt: '2026-04-02T23:30:00.000Z', conditions: [{ metricKey: 'new_coverage', status: 'ERROR', comparator: 'LT', errorThreshold: '80', actualValue: '75' }] }),
   });
   context.after(() => rm(failing.directory, { recursive: true, force: true }));
   await failing.nightly.prepare();

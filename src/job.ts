@@ -32,7 +32,7 @@ import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
 import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
 import { findPullRequest, githubConfigFrom, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
-import { getQualityGateDetails, type QualityGateStatus } from './sonar.js';
+import { getQualityGateDetails, NOT_READY_GATE_TIMEOUT_MS, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
 import { parseModelJson } from './model-json.js';
 
@@ -71,6 +71,7 @@ export type PublishResult = {
   createdPullRequest: boolean;
   prState: PullRequestState;
   prUrl: string | null;
+  prUpdatedAt: string | null;
 };
 export type JobCheckpoint = {
   version: 1;
@@ -117,6 +118,8 @@ export interface JobDependencies {
   readonly sleep: (milliseconds: number) => Promise<void>;
   readonly gatePolls: number;
   readonly gateIntervalMs: number;
+  readonly gateNotReadyTimeoutMs?: number;
+  readonly now?: () => Date;
   readonly timeoutMs: number;
   readonly prepareTimeoutMs: number;
 }
@@ -266,6 +269,7 @@ function readPublish(value: unknown): PublishResult {
     createdPullRequest: publish.createdPullRequest === true,
     prState: publish.prState === 'merged' || publish.prState === 'closed' ? publish.prState : 'open',
     prUrl: typeof publish.prUrl === 'string' ? publish.prUrl : null,
+    prUpdatedAt: typeof publish.prUpdatedAt === 'string' ? publish.prUpdatedAt : null,
   };
 }
 
@@ -357,6 +361,7 @@ async function publishChange(deps: JobDependencies, input: JobInput, effect: Out
   return {
     branch, prNumber, createdPullRequest: pr?.number === undefined ? true : Number(pr.number) !== Number(prNumber),
     prState: pr === null ? 'open' : pullRequestState(pr), prUrl: pr?.html_url ?? `${deps.repositoryUrl}/pull/${prNumber}`,
+    prUpdatedAt: pr?.updated_at ?? deps.now?.().toISOString() ?? new Date().toISOString(),
   };
 }
 
@@ -434,16 +439,28 @@ function checkChangeScope(input: JobInput, changedFiles: string[]): { withinScop
   };
 }
 
-async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<{ passed: boolean; status: QualityGateStatus | null; readAt: string | null }> {
+export async function waitForGate(deps: JobDependencies, input: JobInput, value: unknown): Promise<{ passed: boolean; status: QualityGateStatus | null; readAt: string | null }> {
   const publish = readPublish(value);
   if (publish.prState === 'merged') return { passed: true, status: null, readAt: null };
+  const now = deps.now ?? (() => new Date());
+  const updatedAt = publish.prUpdatedAt === null ? Number.NaN : Date.parse(publish.prUpdatedAt);
+  const lastUpdated = Number.isFinite(updatedAt) ? updatedAt : now().getTime();
+  const deadline = lastUpdated + (deps.gateNotReadyTimeoutMs ?? NOT_READY_GATE_TIMEOUT_MS);
   let latest: QualityGateStatus | null = null;
   let readAt: string | null = null;
   for (let poll = 0; poll < deps.gatePolls; poll += 1) {
     const observation = await deps.getQualityGateStatus(deps.projectKey, publish.prNumber, deps.timeoutMs);
     latest = typeof observation === 'object' ? observation.status : observation === true ? 'OK' : observation === false ? 'NOT_READY' : observation;
-    readAt = typeof observation === 'object' ? observation.readAt : new Date().toISOString();
+    readAt = typeof observation === 'object' ? observation.readAt : now().toISOString();
     if (latest === 'OK') return { passed: true, status: latest, readAt };
+    if (latest === 'ERROR') {
+      await logEvent(input.runId, input.issueKey, 'gate', 'SonarQube quality gate is ERROR; stopping without further polling.');
+      return { passed: false, status: latest, readAt };
+    }
+    if (now().getTime() >= deadline) {
+      await logEvent(input.runId, input.issueKey, 'gate', `SonarQube quality gate remained NOT_READY for ${(deps.gateNotReadyTimeoutMs ?? NOT_READY_GATE_TIMEOUT_MS) / 60_000} minutes after the pull request was last updated.`);
+      return { passed: false, status: latest, readAt };
+    }
     if (poll + 1 < deps.gatePolls) await deps.sleep(deps.gateIntervalMs);
   }
   await logEvent(input.runId, input.issueKey, 'gate', 'Quality gate did not pass before the polling deadline.');

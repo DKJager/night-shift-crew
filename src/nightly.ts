@@ -3,7 +3,7 @@ import { appendJsonlLine, readJsonFile, writeJsonFile } from './store.js';
 import { logEvent } from './nightlog.js';
 import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from './git.js';
 import { findPullRequest, githubConfigFrom, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
-import { getQualityGateDetails, type QualityGateDetails } from './sonar.js';
+import { getQualityGateDetails, NOT_READY_GATE_TIMEOUT_MS, type QualityGateDetails } from './sonar.js';
 import type { Config } from './config.js';
 import type { LedgerEntry } from './report.js';
 
@@ -11,6 +11,7 @@ export interface NightlyState {
   branch: string;
   prNumber: string | null;
   prUrl: string | null;
+  prUpdatedAt: string | null;
   acceptedFixes: number;
   publishedAcceptedFixes: number;
   acceptedIssueKeys: string[];
@@ -40,7 +41,7 @@ export function nightlyBranch(date: Date): string {
 }
 
 export function initialNightlyState(branch: string): NightlyState {
-  return { branch, prNumber: null, prUrl: null, acceptedFixes: 0, publishedAcceptedFixes: 0, acceptedIssueKeys: [], budgetStopReason: null, baseBranchSha: null, baseBranchMovement: null };
+  return { branch, prNumber: null, prUrl: null, prUpdatedAt: null, acceptedFixes: 0, publishedAcceptedFixes: 0, acceptedIssueKeys: [], budgetStopReason: null, baseBranchSha: null, baseBranchMovement: null };
 }
 
 export function defaultNightlyDependencies(config: Config, runId: string, options: { runsDir: string; now?: () => Date; repositoryDir?: string }): NightlyDependencies {
@@ -74,6 +75,7 @@ export class Nightly {
   ) {
     this.state = { ...initialNightlyState(saved?.branch ?? nightlyBranch(deps.now())), ...saved };
     this.state.acceptedIssueKeys ??= [];
+    if (this.state.prNumber !== null && this.state.prUpdatedAt === null) this.state.prUpdatedAt = deps.now().toISOString();
     this.branch = this.state.branch;
   }
 
@@ -117,10 +119,7 @@ export class Nightly {
         await this.stop('The nightly pull request is already closed or merged. No new jobs will start.');
         return;
       }
-      if (existing !== null) {
-        this.state.prNumber = String(existing.number);
-        this.state.prUrl = existing.html_url ?? `https://github.com/${this.config.githubOwner}/${this.config.githubRepo}/pull/${existing.number}`;
-      }
+      if (existing !== null) this.adoptPullRequest(existing);
       await this.save();
       await this.deps.record({ kind: 'effect', outcome: 'intent', reason: `nightly-branch:${this.branch}` });
       if (!await this.deps.branchExistsOnOrigin(this.branch, 30_000, this.deps.repositoryDir)) {
@@ -138,17 +137,48 @@ export class Nightly {
     return this.serialized(async () => {
       if (this.state.budgetStopReason !== null) return false;
       if (this.state.prNumber === null) {
-        await this.deps.record({ kind: 'quality_budget', outcome: 'not_ready', reason: 'Nightly pull request has not been opened; no nightly gate is available before the first fix.' });
+        await this.waitForNightlyGate('Nightly pull request has not been opened; no nightly gate is available before the first fix.');
         return true;
       }
       const gate = await this.deps.getQualityGate(this.config.sonarProjectKey, this.state.prNumber, 30_000);
       await this.deps.record({ kind: 'gate', outcome: gate.status, location: 'nightly', reason: JSON.stringify(gate.conditions) });
+      if (gate.status === 'ERROR') {
+        const detail = gate.conditions.filter((condition) => condition.status !== 'OK').map((condition) => `${condition.metricKey ?? 'unnamed condition'}=${condition.status}`).join(', ');
+        await this.stop(`Nightly quality budget failed: gate ERROR${detail === '' ? '' : `; ${detail}`}. No new jobs will start.`);
+        return false;
+      }
+      if (gate.status === 'NOT_READY' || gate.conditions.length === 0) return this.waitForPendingGate();
       const failing = gate.conditions.filter((condition) => condition.status !== 'OK');
-      if (gate.status === 'OK' && failing.length === 0) return true;
+      if (failing.length === 0) return true;
       const detail = failing.map((condition) => `${condition.metricKey ?? 'unnamed condition'}=${condition.status}`).join(', ');
-      await this.stop(`Nightly quality budget failed: gate ${gate.status}${detail === '' ? '' : `; ${detail}`}. No new jobs will start.`);
+      await this.stop(`Nightly quality budget failed: gate ${gate.status}; ${detail}. No new jobs will start.`);
       return false;
     });
+  }
+
+  private async waitForPendingGate(): Promise<boolean> {
+    const updatedAt = this.state.prUpdatedAt === null ? Number.NaN : Date.parse(this.state.prUpdatedAt);
+    const elapsed = Number.isFinite(updatedAt) ? this.deps.now().getTime() - updatedAt : 0;
+    const reason = `Nightly quality gate is not ready. Jobs may continue while SonarQube analyzes the pull request; the shift stops if it is still not ready 30 minutes after the last update (${this.state.prUpdatedAt ?? 'time not recorded'}).`;
+    if (elapsed < NOT_READY_GATE_TIMEOUT_MS) {
+      await this.waitForNightlyGate(reason);
+      return true;
+    }
+    await this.stop(`Nightly quality gate remained NOT_READY for at least 30 minutes after the nightly pull request was last updated (${this.state.prUpdatedAt ?? 'time not recorded'}). No new jobs will start.`);
+    return false;
+  }
+
+  private async waitForNightlyGate(reason: string): Promise<void> {
+    await this.deps.record({ kind: 'quality_budget', outcome: 'waiting', reason });
+    await this.deps.log(null, 'quality_budget', reason);
+    await this.save();
+  }
+
+  private adoptPullRequest(pr: PullRequest): void {
+    this.state.prNumber = String(pr.number);
+    this.state.prUrl = pr.html_url ?? `https://github.com/${this.config.githubOwner}/${this.config.githubRepo}/pull/${pr.number}`;
+    const updatedAt = pr.updated_at === null || pr.updated_at === undefined ? Number.NaN : Date.parse(pr.updated_at);
+    this.state.prUpdatedAt = Number.isFinite(updatedAt) ? new Date(updatedAt).toISOString() : this.deps.now().toISOString();
   }
 
   private async stop(reason: string): Promise<void> {
@@ -196,17 +226,18 @@ export class Nightly {
       await this.stop('The nightly pull request is closed or merged; a person must create the next nightly shift.');
       return;
     }
-    if (existing !== null) {
-      this.state.prNumber = String(existing.number);
-      this.state.prUrl = existing.html_url ?? `https://github.com/${this.config.githubOwner}/${this.config.githubRepo}/pull/${existing.number}`;
-    }
+    if (existing !== null) this.adoptPullRequest(existing);
     await this.deps.record({ kind: 'effect', outcome: 'intent', reason: `nightly-pull-request:${this.branch}` });
     if (existing !== null && this.state.prNumber !== null) {
-      if (existing.body !== nightlyBody(this.state, this.config.baseBranch)) await this.deps.updatePullRequest(this.state.prNumber, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000);
+      if (existing.body !== nightlyBody(this.state, this.config.baseBranch)) {
+        await this.deps.updatePullRequest(this.state.prNumber, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000);
+        this.state.prUpdatedAt = this.deps.now().toISOString();
+      }
     } else {
       const number = await this.deps.openPullRequest(this.branch, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000, this.config.baseBranch);
       this.state.prNumber = number;
       this.state.prUrl = `https://github.com/${this.config.githubOwner}/${this.config.githubRepo}/pull/${number}`;
+      this.state.prUpdatedAt = this.deps.now().toISOString();
     }
     await this.save();
     await this.deps.record({ kind: 'effect', outcome: 'done', reason: `nightly-pull-request:${this.branch}` });

@@ -29,6 +29,7 @@ export interface QualityGateDetails {
 export type SonarConfig = Pick<Config, 'sonarHost' | 'sonarToken'>;
 const PAGE_SIZE = 500;
 const API_RESULT_LIMIT = 10_000;
+export const NOT_READY_GATE_TIMEOUT_MS = 30 * 60_000;
 let fetchImpl: typeof fetch = globalThis.fetch;
 
 export function setFetchImplementation(fetch: typeof globalThis.fetch): void {

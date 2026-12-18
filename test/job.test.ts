@@ -8,7 +8,7 @@ import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../src/config.js';
 import {
   branchForIssue, checkpointPath, createJobTools, defineJobWorkflow, readJobResult, readReviewDecision, readTirionResult,
-  runJob, settleJob, durableOutsideEffect, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
+  runJob, settleJob, durableOutsideEffect, waitForGate, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
 } from '../src/job.js';
 
 const config: Config = {
@@ -73,6 +73,70 @@ function throwsForBranch(value: string): void {
   let threw = false;
   try { branchForIssue(value); } catch { threw = true; }
   equal(threw, true, `unsafe issue key should fail: ${JSON.stringify(value)}`);
+}
+
+test('a job gate waits through NOT_READY then accepts OK with a fake clock', async () => {
+  let time = Date.parse('2026-04-02T22:00:00.000Z');
+  let polls = 0;
+  const deps = {
+    ...dependencies('/repo/worktree'),
+    gatePolls: 5,
+    gateIntervalMs: 60_000,
+    now: () => new Date(time),
+    sleep: async (milliseconds: number) => { time += milliseconds; },
+    getQualityGateStatus: async () => {
+      polls += 1;
+      return { status: polls === 1 ? 'NOT_READY' as const : 'OK' as const, conditions: [], readAt: new Date(time).toISOString() };
+    },
+  } as JobDependencies;
+  const result = await waitForGate(deps, input, jobPublish(time));
+  equal(result.passed, true);
+  equal(result.status, 'OK');
+  equal(polls, 2);
+  equal(time, Date.parse('2026-04-02T22:01:00.000Z'));
+});
+
+test('a job gate still NOT_READY after 31 minutes stops waiting', async () => {
+  let time = Date.parse('2026-04-02T22:00:00.000Z');
+  let polls = 0;
+  const deps = {
+    ...dependencies('/repo/worktree'),
+    gatePolls: 60,
+    gateIntervalMs: 31 * 60_000,
+    now: () => new Date(time),
+    sleep: async (milliseconds: number) => { time += milliseconds; },
+    getQualityGateStatus: async () => {
+      polls += 1;
+      return { status: 'NOT_READY' as const, conditions: [], readAt: new Date(time).toISOString() };
+    },
+  } as JobDependencies;
+  const result = await waitForGate(deps, input, jobPublish(Date.parse('2026-04-02T22:00:00.000Z')));
+  equal(result.passed, false);
+  equal(result.status, 'NOT_READY');
+  equal(polls, 2);
+  equal(time, Date.parse('2026-04-02T22:31:00.000Z'));
+});
+
+test('a job gate ERROR stops at once without another poll', async () => {
+  let polls = 0;
+  const deps = {
+    ...dependencies('/repo/worktree'),
+    gatePolls: 60,
+    getQualityGateStatus: async () => {
+      polls += 1;
+      return { status: 'ERROR' as const, conditions: [], readAt: '2026-04-02T22:00:00.000Z' };
+    },
+  } as JobDependencies;
+  const result = await waitForGate(deps, input, jobPublish(Date.parse('2026-04-02T22:00:00.000Z')));
+  deepEqual(result, { passed: false, status: 'ERROR', readAt: '2026-04-02T22:00:00.000Z' });
+  equal(polls, 1);
+});
+
+function jobPublish(updatedAt: number) {
+  return {
+    branch: 'crew/S123', prNumber: '17', createdPullRequest: true, prState: 'open', prUrl: 'https://example.test/pull/17',
+    prUpdatedAt: new Date(updatedAt).toISOString(),
+  };
 }
 
 test('structured tool results and reviewer decisions reject malformed output', async () => {

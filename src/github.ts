@@ -15,6 +15,7 @@ export interface PullRequest {
   head: { ref: string };
   html_url?: string | null;
   body?: string | null;
+  updated_at?: string | null;
 }
 
 export type PullRequestState = 'open' | 'merged' | 'closed';
