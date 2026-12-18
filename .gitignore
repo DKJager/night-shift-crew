@@ -20,4 +20,8 @@ runs/
 
 # OS generated files
 .DS_Store
-Thumbs.db
+Thumbs.dbnode_modules/
+coverage/
+runs/
+.env
+*.log
