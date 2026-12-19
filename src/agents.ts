@@ -45,10 +45,16 @@ export interface CrewAgents {
 export type TirionTool = OmegaAgent['tools'][number];
 
 // Code chooses safe candidates; the model only explains and orders this already-filtered list.
-export function selectSafeJobs(issues: readonly SonarIssue[], limit = 20): ScoutResult {
+export function selectSafeJobs(issues: readonly SonarIssue[], limit = 20, excludedIssueKeys: Set<string> = new Set()): ScoutResult {
   const jobs: NightJob[] = [];
   const rejected: ScoutResult['rejected'] = [];
   for (const issue of [...issues].sort((a, b) => a.key.localeCompare(b.key))) {
+    // Skip issues that have already been attempted
+    if (excludedIssueKeys.has(issue.key)) {
+      rejected.push({ issueKey: issue.key, reason: 'Already attempted in this run.' });
+      continue;
+    }
+    
     const file = issue.component.includes(':') ? issue.component.split(':').slice(1).join(':') : issue.component;
     const safe = issue.status === 'OPEN' && file.length > 0 && !file.startsWith('/') && !file.includes('..') && !/[\r\n{}]/.test(file);
     if (!safe) {

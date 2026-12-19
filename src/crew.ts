@@ -23,7 +23,7 @@ export interface ShiftState {
 
 export interface CrewDependencies {
   searchIssues: (projectKey: string) => Promise<SonarIssue[]>;
-  scout: (issues: readonly SonarIssue[], config: Config) => Promise<NightJob[]>;
+  scout: (issues: readonly SonarIssue[], attemptedJobs: Set<string>) => Promise<NightJob[]>;
   runJob: (config: Config, input: JobInput, options?: JobOptions) => Promise<JobExecution>;
   jobOptions: (runId: string, input: JobInput) => JobOptions;
   now: () => Date;
@@ -144,11 +144,12 @@ function defaultDependencies(config: Config, runId: string, options: CrewOptions
   const nightlyDependencies = options.dependencies?.nightlyDependencies;
   return {
     searchIssues,
-    scout: async (issues) => {
+    scout: async (issues, attemptedJobs) => {
       const base = modelProviders(config, options.providers).find((candidate) => candidate.id === 'crew-scout');
       if (base === undefined) throw new Error('Missing scout model provider.');
       const provider = ledgerModelProvider(base, runId, undefined, record);
-      const selected = selectSafeJobs(issues);
+      // Pass the attempted jobs to selectSafeJobs to exclude them during selection
+      const selected = selectSafeJobs(issues, 20, attemptedJobs);
       const result = await runAgent(createScoutAgent(config, provider), JSON.stringify(selected), { providers: [provider] });
       return rankedJobs(issues, responseContent(result.content));
     },
@@ -260,9 +261,13 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
     if (existing === null) await record(runId, { kind: 'shift', outcome: 'started' });
     await deps.nightly.prepare();
     await deps.nightly.restoreAccepted(await readJsonlFile<LedgerEntry>(path.join(runsDirectory(mutableOptions), runId, 'ledger.jsonl')));
+    
+    // Restore attempted jobs
+    const attemptedJobs = await readAttemptedJobs(path.join(runsDirectory(mutableOptions), runId));
+    
     await resumePending(config, mutableOptions, deps);
     if (!resumeOnly && deps.nightly.snapshot.acceptedFixes - deps.nightly.snapshot.publishedAcceptedFixes >= 3) await deps.nightly.publish();
-    if (!resumeOnly) await nightLoop(config, runId, mutableOptions, deps, deadline);
+    if (!resumeOnly) await nightLoop(config, runId, mutableOptions, deps, deadline, attemptedJobs);
     await deps.nightly.publish();
     const finishedAt = deps.now().toISOString();
     await record(runId, { kind: 'shift', outcome: 'finished' });
@@ -280,9 +285,18 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
   }
 }
 
-async function nightLoop(config: Config, runId: string, options: CrewOptions, deps: CrewDependencies, deadline: number): Promise<void> {
+async function nightLoop(config: Config, runId: string, options: CrewOptions, deps: CrewDependencies, deadline: number, attemptedJobs: Set<string>): Promise<void> {
   const completed = new Set<string>();
   let consecutiveZeroScans = 0;
+  
+  // Save attempted jobs periodically
+  const saveAttemptedJobsPeriodically = async () => {
+    await writeAttemptedJobs(path.join(runsDirectory(options), runId), attemptedJobs);
+  };
+  
+  let lastSaveTime = Date.now();
+  const SAVE_INTERVAL_MS = 30000; // Save every 30 seconds
+  
   while (deps.now().getTime() < deadline) {
     if (!await deps.nightly.budget()) return;
     const issues = await deps.searchIssues(config.sonarProjectKey);
@@ -298,19 +312,34 @@ async function nightLoop(config: Config, runId: string, options: CrewOptions, de
       consecutiveZeroScans = 0; // Reset counter when issues are found
     }
     
-    const jobs = (await deps.scout(issues, config)).filter((job) => !completed.has(job.issueKey));
-    await deps.log(runId, null, 'scan', `Selected ${jobs.length} jobs from ${issues.length} issues.`);
-    if (jobs.length === 0) {
+    // Select jobs excluding previously attempted ones and those already accepted tonight
+    const jobs = await deps.scout(issues, attemptedJobs);
+    const filteredJobs = jobs.filter((job) => !completed.has(job.issueKey) && !deps.nightly.snapshot.acceptedIssueKeys.includes(job.issueKey));
+    const skippedAsCompleted = jobs.length - filteredJobs.length;
+    const skippedAsAlreadyAccepted = jobs.filter((job) => deps.nightly.snapshot.acceptedIssueKeys.includes(job.issueKey)).length;
+    await deps.log(runId, null, 'scan', `Selected ${filteredJobs.length} jobs (${skippedAsCompleted} skipped as already completed, ${skippedAsAlreadyAccepted} skipped as already accepted tonight) from ${issues.length} issues.`);
+    if (filteredJobs.length === 0) {
       await deps.sleep(deps.rescanIntervalMs);
       continue;
     }
-    for (const job of jobs) {
+    for (const job of filteredJobs) {
       if (deps.now().getTime() >= deadline) return;
       if (!await deps.nightly.budget()) return;
       await executeJob(config, { ...job, runId: options.runId ?? 'current' }, options, deps);
       completed.add(job.issueKey);
+      attemptedJobs.add(job.issueKey);
+    }
+    
+    // Periodically save attempted jobs
+    const currentTime = Date.now();
+    if (currentTime - lastSaveTime > SAVE_INTERVAL_MS) {
+      await saveAttemptedJobsPeriodically();
+      lastSaveTime = currentTime;
     }
   }
+  
+  // Final save of attempted jobs
+  await writeAttemptedJobs(path.join(runsDirectory(options), runId), attemptedJobs);
 }
 
 export async function runNightShift(config: Config, options: CrewOptions = {}): Promise<void> {
@@ -319,5 +348,20 @@ export async function runNightShift(config: Config, options: CrewOptions = {}): 
 
 export async function resumeNightShift(config: Config, options: CrewOptions = {}): Promise<void> {
   await runShift(config, options, true);
+}
+
+// Functions to persist attempted jobs
+async function readAttemptedJobs(directory: string): Promise<Set<string>> {
+  try {
+    const data = await readJsonFile<{ attemptedJobs: string[] }>(path.join(directory, 'attempted-jobs.json'));
+    return new Set(data.attemptedJobs);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Set();
+    throw error;
+  }
+}
+
+async function writeAttemptedJobs(directory: string, attemptedJobs: Set<string>): Promise<void> {
+  await writeJsonFile(path.join(directory, 'attempted-jobs.json'), { attemptedJobs: Array.from(attemptedJobs) });
 }
 
