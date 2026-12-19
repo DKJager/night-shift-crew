@@ -1,5 +1,6 @@
 import { deepEqual, equal, match, ok, rejects, strictEqual } from 'node:assert';
-import { spawn } from 'node:child_process';
+import { execFile as execFileCallback, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,8 +9,12 @@ import { functionModel } from '@future-agi/omega-core/testing';
 import type { Config } from '../src/config.js';
 import {
   branchForIssue, checkpointPath, createJobTools, defineJobWorkflow, readJobResult, readReviewDecision, readTirionResult,
-  runJob, settleJob, durableOutsideEffect, waitForGate, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
+  runJob, settleJob, durableOutsideEffect, waitForGate, setExecFileImplementation, type EffectRecord, type JobDependencies, type JobInput, type JobCheckpoint, type SettlementFacts,
 } from '../src/job.js';
+import { NothingToPublishError } from '../src/github.js';
+
+const realExecFile = promisify(execFileCallback);
+test.afterEach(() => setExecFileImplementation(realExecFile));
 
 const config: Config = {
   sonarHost: 'https://sonar.example.test', sonarToken: 'sonar-token', sonarProjectKey: 'owner_repo',
@@ -171,6 +176,30 @@ test('the graph contains only the seven specified job steps and skips publish af
   equal(execution.result.reason, 'Target tests failed.');
   const effects = JSON.parse(`[${(await readFile(path.join(directory, 'effects.jsonl'), 'utf8')).trim().split('\n').join(',')}]`) as EffectRecord[];
   deepEqual(effects.filter((effect) => effect.step !== 'effect').map((effect) => effect.step), ['pick', 'fix', 'check', 'settle']);
+});
+
+test('the job check fails and drops changes outside the named file', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-scope-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  setExecFileImplementation((async (_command: string, args: string[]) => {
+    deepEqual(args, ['diff', '--cached', '--name-only']);
+    return { stdout: 'src/example.ts\nsrc/other.ts\n', stderr: '' };
+  }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
+  const tools = createJobTools({
+    config, input, effectsPath: path.join(directory, 'effects.jsonl'), record: async () => {},
+    deps: dependencies(path.join(directory, 'worktree')) as JobDependencies,
+  }, providers);
+  const check = tools.tools.find((tool) => tool.name === 'check');
+  ok(check);
+  const result = await check.execute(
+    { fix: { toolResults: [{ name: 'run_tirion', ok: true, content: { exitCode: 0, summary: 'Fixed.', sessionId: 'session-1' } }] } },
+    { sandbox: {}, signal: new AbortController().signal } as unknown as Parameters<typeof check.execute>[1],
+  ) as unknown as SettlementFacts['checks'];
+  equal(result.passed, false);
+  equal(result.testsPassed, true);
+  match(result.reason, /Changed files outside the named file: src\/other\.ts/);
+  deepEqual(result.extraFiles, ['src/other.ts']);
+  equal(settleJob({ ...facts, checks: result }).status, 'dropped');
 });
 
 test('writes a complete evidence bundle and readable PR summary with a nightly base', async (context) => {
@@ -396,6 +425,27 @@ test('publish reuses an existing remote branch and only opens its missing pull r
   equal(execution.result.prNumber, '23');
   deepEqual(calls.map((call) => call.name), ['branchExistsOnOrigin', 'openPullRequest']);
   deepEqual(calls[0]?.args, ['crew/S123', 5000, '/repo']);
+});
+
+test('a 422 for a head with no commits ahead drops the job without polling or fabricating a PR', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-empty-publish-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  let gatePolls = 0;
+  let merges = 0;
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      openPullRequest: async () => { throw new NothingToPublishError('crew/S123', 'master'); },
+      getQualityGateStatus: async () => { gatePolls += 1; return true; },
+      mergePullRequest: async () => { merges += 1; },
+    }),
+  });
+  equal(execution.result.status, 'dropped');
+  match(execution.result.reason, /nothing to publish/);
+  equal(execution.result.prNumber, undefined);
+  equal(gatePolls, 0);
+  equal(merges, 0);
 });
 
 test('publish fails closed when remote-branch lookup cannot determine reuse', async (context) => {

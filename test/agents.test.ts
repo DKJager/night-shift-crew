@@ -54,7 +54,7 @@ test('scout selection is deterministic and rejects unsafe paths', () => {
     issue('A1', 'project:src/a.ts'),
   ], 2);
   deepEqual(selected.jobs.map((job) => job.issueKey), ['A1', 'B2']);
-  equal(selected.jobs[0]?.instruction, 'Fix typescript:S1: Simplify this. in src/a.ts near line 7. Change only this file and do not edit tests.');
+  equal(selected.jobs[0]?.instruction, 'Fix typescript:S1: Simplify this.\nEdit only src/a.ts; edit only the lines of this issue (line 7). Do not search for or change the same pattern elsewhere. Do not edit tests or any other file.');
   deepEqual(selected.rejected.map((entry) => entry.issueKey).sort(), ['CLOSED', 'TRAVERSAL']);
   equal(selectSafeJobs([issue('A1', 'project:src/a.ts'), issue('B2', 'project:src/b.ts')], 1).jobs.length, 1);
   ok(selectSafeJobs([issue('A1', 'project:src/a.ts')]).jobs[0]);

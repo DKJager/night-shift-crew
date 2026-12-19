@@ -31,7 +31,7 @@ import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.j
 import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
 import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
-import { findPullRequest, githubConfigFrom, mergePullRequest, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
+import { findPullRequest, githubConfigFrom, isNothingToPublish, mergePullRequest, NOTHING_TO_PUBLISH, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
 import { getQualityGateDetails, NOT_READY_GATE_TIMEOUT_MS, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
 import { parseModelJson } from './model-json.js';
@@ -72,6 +72,7 @@ export type PublishResult = {
   prState: PullRequestState;
   prUrl: string | null;
   prUpdatedAt: string | null;
+  nothingToPublish?: boolean;
 };
 export type JobCheckpoint = {
   version: 1;
@@ -262,7 +263,7 @@ function readCheck(value: unknown): CheckResult {
 
 function readPublish(value: unknown): PublishResult {
   const publish = object(value);
-  if (text(publish.prNumber) === '') throw new Error('Publish returned no pull request number.');
+  if (text(publish.prNumber) === '' && publish.nothingToPublish !== true) throw new Error('Publish returned no pull request number.');
   return {
     branch: text(publish.branch),
     prNumber: text(publish.prNumber),
@@ -270,6 +271,7 @@ function readPublish(value: unknown): PublishResult {
     prState: publish.prState === 'merged' || publish.prState === 'closed' ? publish.prState : 'open',
     prUrl: typeof publish.prUrl === 'string' ? publish.prUrl : null,
     prUpdatedAt: typeof publish.prUpdatedAt === 'string' ? publish.prUpdatedAt : null,
+    ...(publish.nothingToPublish === true ? { nothingToPublish: true } : {}),
   };
 }
 
@@ -348,15 +350,23 @@ async function publishChange(deps: JobDependencies, input: JobInput, effect: Out
   const open = async (): Promise<string> => {
     const found = asPullRequest(await findExisting());
     if (found !== null) return String(found.number);
-    return deps.openPullRequest(
-      branch,
-      `Fix SonarQube issue ${input.issueKey}`,
-      `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge into ${deps.baseBranch}.`,
-      deps.timeoutMs,
-      deps.baseBranch,
-    );
+    try {
+      return await deps.openPullRequest(
+        branch,
+        `Fix SonarQube issue ${input.issueKey}`,
+        `${input.instruction}\n\nCreated by Night Shift Crew. Tests, diff limits, SonarQube, and an independent reviewer are checked before merge into ${deps.baseBranch}.`,
+        deps.timeoutMs,
+        deps.baseBranch,
+      );
+    } catch (error) {
+      if (!isNothingToPublish(error)) throw error;
+      return NOTHING_TO_PUBLISH;
+    }
   };
   const prNumber = await effect('open_pull_request', open, open);
+  if (prNumber === NOTHING_TO_PUBLISH) {
+    return { branch, prNumber: '', createdPullRequest: false, prState: 'open', prUrl: null, prUpdatedAt: null, nothingToPublish: true };
+  }
   const pr = existing ?? asPullRequest(await findExisting());
   return {
     branch, prNumber, createdPullRequest: pr?.number === undefined ? true : Number(pr.number) !== Number(prNumber),
@@ -393,6 +403,7 @@ async function checkChange(config: Config, deps: JobDependencies, input: JobInpu
   
   // Check scope: ensure changes are only to the named file
   let extraFiles: string[] = [];
+  let scopePassed = true;
   try {
     const gitArgs = ['diff', '--cached', '--name-only'];
     const { stdout } = await execFileImpl('git', gitArgs, { 
@@ -403,15 +414,16 @@ async function checkChange(config: Config, deps: JobDependencies, input: JobInpu
     const scopeCheck = checkChangeScope(input, changedFiles);
     
     if (!scopeCheck.withinScope) {
-      reason += `; ${scopeCheck.reason}`;
+      reason = `${reason === 'Local checks passed.' || reason === '' ? '' : `${reason}; `}${scopeCheck.reason}`;
       extraFiles = scopeCheck.extraFiles;
+      scopePassed = false;
     }
   } catch (checkingError) {
     console.warn(`Scope check failed: ${checkingError instanceof Error ? checkingError.message : String(checkingError)}`);
   }
-  
+
   const diffText = await deps.getDiff(deps.timeoutMs, deps.worktreeDir);
-  return { passed: testsPassed && diff.withinLimits && allowedFiles, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText, extraFiles: extraFiles.length === 0 ? undefined : extraFiles };
+  return { passed: prepared && testsPassed && diff.withinLimits && allowedFiles && scopePassed && diff.binaryFiles === undefined, testsPassed, files: diff.files, lines: diff.lines, reason: reason || 'Local checks passed.', diff: diffText, extraFiles: extraFiles.length === 0 ? undefined : extraFiles };
 
 }
 
@@ -657,28 +669,33 @@ export function createJobTools(context: ToolContext, providers?: readonly ModelP
   });
   const publish = runTool('publish', context, async () => {
     const result = await publishChange(deps, input, effect);
-    evidence.pullRequest = { number: Number(result.prNumber), url: result.prUrl, head: result.branch, base: deps.baseBranch };
+    evidence.pullRequest = { number: result.nothingToPublish === true ? null : Number(result.prNumber), url: result.prUrl, head: result.branch, base: deps.baseBranch };
     evidence.commitSha = await deps.getCommitSha?.(deps.timeoutMs, deps.worktreeDir) ?? null;
     await save();
-    return { ...result, outcome: 'succeeded' };
+    return { ...result, outcome: result.nothingToPublish === true ? NOTHING_TO_PUBLISH : 'succeeded' };
   });
   const gate = jobTool('gate', 'Poll the SonarQube pull-request quality gate until it passes or the polling deadline expires.', {
     publish: { type: 'object' },
   }, async (value) => {
-    const result = await waitForGate(deps, input, value.publish);
+    const publish = readPublish(value.publish);
+    const result = publish.nothingToPublish === true
+      ? { passed: false, status: null, readAt: null }
+      : await waitForGate(deps, input, value.publish);
     evidence.qualityGate = { status: result.status, readAt: result.readAt };
     await save();
     await record('gate', 'succeeded', result.status ?? 'not read');
     return { ...result, outcome: 'succeeded' };
   });
   const settle = jobTool('settle', 'Apply all four merge conditions and settle the pull request.', {
-    checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, prState: { type: ['string', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
+    checks: { type: 'object' }, prNumber: { type: ['string', 'null'] }, prState: { type: ['string', 'null'] }, nothingToPublish: { type: ['boolean', 'null'] }, qualityGateOk: { type: ['boolean', 'null'] }, review: { type: ['object', 'string', 'null'] },
   }, async (value) => {
     const checks = readCheck(value.checks);
     const review = parseReviewText(value.review);
     const reviewed = readReviewDecision(review);
     Object.assign(evidence.reviewer, reviewEvidence(reviewed, checks.passed && validReview(review)));
-    const result = text(value.prState) === 'merged'
+    const result = value.nothingToPublish === true
+      ? { status: 'dropped' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), reason: `${NOTHING_TO_PUBLISH}: ${branchForIssue(input.issueKey)} has no commits ahead of ${deps.baseBranch}.` }
+      : text(value.prState) === 'merged'
       ? { status: 'merged' as const, issueKey: input.issueKey, branch: branchForIssue(input.issueKey), prNumber: text(value.prNumber), reason: 'Pull request was already merged.' }
       : settleJob({
       issueKey: input.issueKey,
@@ -730,7 +747,7 @@ export function defineJobWorkflow(jobTools: JobTools): AgentWorkflow {
         config: { timeout: 600_000 },
       }),
       toolStep('settle', byName('settle'), { arguments: {
-        prNumber: '{{nodes.publish.content.prNumber}}', prState: '{{nodes.publish.content.prState}}', checks: '{{nodes.check.content}}',
+        prNumber: '{{nodes.publish.content.prNumber}}', prState: '{{nodes.publish.content.prState}}', nothingToPublish: '{{nodes.publish.content.nothingToPublish}}', checks: '{{nodes.check.content}}',
         qualityGateOk: '{{nodes.gate.content.passed}}', review: '{{nodes.review.content}}',
       } }),
     ],

@@ -1,6 +1,7 @@
 import { createSign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Config } from './config.js';
+import { githubFailureMessage } from './github.js';
 
 export type GitHubAuthConfig = Pick<
   Config,
@@ -90,7 +91,7 @@ export function createGitHubTokenProvider(config: GitHubAuthConfig, options: Git
     } catch (error) {
       throw new Error(`GitHub App token request failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (!response.ok) throw new Error(`GitHub App token request failed: ${response.status} ${response.statusText}`);
+    if (!response.ok) throw new Error(`GitHub App token request failed: ${await githubFailureMessage(response)}`);
     let body: unknown;
     try { body = await response.json(); } catch { throw new Error('GitHub App token response was not JSON.'); }
     if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new Error('GitHub App token response was not an object.');

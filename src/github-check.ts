@@ -2,7 +2,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
 import { createGitHubTokenProvider } from './github-auth.js';
-import type { GitHubConfig } from './github.js';
+import { githubFailureMessage, type GitHubConfig } from './github.js';
 
 export interface RepositorySummary {
   fullName: string;
@@ -57,10 +57,10 @@ export async function runGitHubCheck(options: GitHubCheckOptions = {}): Promise<
   try {
     const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'Night-Shift-Crew' };
     const repositoryResponse = await fetchImpl(`${config.githubApiUrl ?? 'https://api.github.com'}/repos/${config.githubOwner}/${config.githubRepo}`, { headers, signal: AbortSignal.timeout(30_000) });
-    if (!repositoryResponse.ok) throw new Error(`GitHub API error: ${repositoryResponse.status} ${repositoryResponse.statusText}`);
+    if (!repositoryResponse.ok) throw new Error(await githubFailureMessage(repositoryResponse));
     const repository = record(await repositoryResponse.json());
     const pullsResponse = await fetchImpl(`${config.githubApiUrl ?? 'https://api.github.com'}/repos/${config.githubOwner}/${config.githubRepo}/pulls?state=open&per_page=100`, { headers, signal: AbortSignal.timeout(30_000) });
-    if (!pullsResponse.ok) throw new Error(`GitHub API error: ${pullsResponse.status} ${pullsResponse.statusText}`);
+    if (!pullsResponse.ok) throw new Error(await githubFailureMessage(pullsResponse));
     const pulls: unknown = await pullsResponse.json();
     if (!Array.isArray(pulls)) throw new Error('GitHub pull request response was not an array.');
     return {

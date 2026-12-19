@@ -5,6 +5,9 @@ import {
   openPullRequest, 
   mergePullRequest,
   updatePullRequest,
+  listCrewPullRequests,
+  crewIssueKeysWithPullRequests,
+  NothingToPublishError,
   setFetchImplementation 
 } from '../src/github.js';
 
@@ -137,6 +140,72 @@ test('nightly PRs target their requested base and updates use PATCH on the same 
   equal(requests[1]!.url, 'https://api.github.com/repos/test-owner/test-repo/pulls/44');
   equal(requests[1]!.options.method, 'PATCH');
   equal(JSON.parse(requests[1]!.options.body).body, 'Evidence updated');
+});
+
+test('GitHub failures include the response message and every errors entry', async () => {
+  setFetchImplementation((async () => new Response(JSON.stringify({ message: 'Validation Failed', errors: [{ resource: 'PullRequest', code: 'custom', message: 'No commits between master and crew/S1' }] }), { status: 422, statusText: 'Unprocessable Entity' })) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  await rejects(updatePullRequest('17', 'Title', 'Body'), (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    equal(message.includes('422 Unprocessable Entity'), true);
+    equal(message.includes('Validation Failed'), true);
+    equal(message.includes('No commits between master and crew/S1'), true);
+    return true;
+  });
+});
+
+test('a 422 reuses the pull request with the exact head and base, including merged pull requests', async () => {
+  const requests: string[] = [];
+  setFetchImplementation((async (url: string, options: { method?: string }) => {
+    requests.push(url);
+    if (options.method === 'POST') return Response.json({ message: 'Validation Failed', errors: [{ message: 'A pull request already exists.' }] }, { status: 422, statusText: 'Unprocessable Entity' });
+    return Response.json([{ number: 81, title: 'Merged fix', state: 'closed', merged_at: '2026-04-01T00:00:00Z', head: { ref: 'crew/S1' }, base: { ref: 'night/2026-04-02' } }]);
+  }) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  equal(await openPullRequest('crew/S1', 'Fix', 'Body', 5000, 'night/2026-04-02'), '81');
+  equal(requests[1]?.includes('state=all'), true);
+  equal(requests[1]?.includes('head=test-owner:crew%2FS1'), true);
+  equal(requests[1]?.includes('base=night%2F2026-04-02'), true);
+});
+
+test('a 422 with no matching pull request and no commits ahead reports nothing to publish', async () => {
+  const requests: string[] = [];
+  setFetchImplementation((async (url: string, options: { method?: string }) => {
+    requests.push(url);
+    if (options.method === 'POST') return Response.json({ message: 'Validation Failed', errors: [] }, { status: 422 });
+    if (url.includes('/pulls?')) return Response.json([]);
+    return Response.json({ status: 'identical', ahead_by: 0 });
+  }) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  await rejects(openPullRequest('crew/S1', 'Fix', 'Body', 5000, 'master'), (error: unknown) => {
+    equal(error instanceof NothingToPublishError, true);
+    equal(String(error).includes('nothing to publish'), true);
+    return true;
+  });
+  equal(requests.at(-1), 'https://api.github.com/repos/test-owner/test-repo/compare/master...crew%2FS1');
+});
+
+test('a 422 with commits ahead and no pull request preserves the detailed GitHub error', async () => {
+  setFetchImplementation((async (url: string, options: { method?: string }) => {
+    if (options.method === 'POST') return Response.json({ message: 'Validation Failed', errors: [{ message: 'Review the branch settings.' }] }, { status: 422 });
+    if (url.includes('/pulls?')) return Response.json([]);
+    return Response.json({ status: 'ahead', ahead_by: 1 });
+  }) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  await rejects(openPullRequest('crew/S1', 'Fix', 'Body', 5000, 'master'), /Validation Failed.*Review the branch settings/);
+});
+
+test('crew pull-request listing includes all states and filters open and merged crew heads', async () => {
+  const requests: string[] = [];
+  setFetchImplementation((async (url: string) => {
+    requests.push(url);
+    return Response.json([
+      { number: 1, title: 'Open', state: 'open', merged_at: null, head: { ref: 'crew/OPEN' } },
+      { number: 2, title: 'Merged', state: 'closed', merged_at: '2026-04-01T00:00:00Z', head: { ref: 'crew/MERGED' } },
+      { number: 3, title: 'Unmerged', state: 'closed', merged_at: null, head: { ref: 'crew/UNMERGED' } },
+      { number: 4, title: 'Other', state: 'open', merged_at: null, head: { ref: 'feature/other' } },
+    ]);
+  }) as unknown as Parameters<typeof setFetchImplementation>[0]);
+  const pullRequests = await listCrewPullRequests();
+  deepEqual([...crewIssueKeysWithPullRequests(pullRequests)].sort(), ['MERGED', 'OPEN']);
+  equal(requests.length, 1);
+  equal(requests[0], 'https://api.github.com/repos/test-owner/test-repo/pulls?state=all&per_page=100&page=1');
 });
 
 test('mergePullRequest should merge an existing pull request', async () => {

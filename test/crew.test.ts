@@ -43,6 +43,7 @@ function harness(overrides: DependencyOverrides = {}, directory = '/tmp/night-sh
   const now = () => new Date(time);
   const dependencies: DependencyOverrides = {
     searchIssues: async (...args) => { calls.push({ name: 'searchIssues', args }); return [issue]; },
+    listCrewPullRequests: async (...args) => { calls.push({ name: 'listCrewPullRequests', args }); return []; },
     scout: async (...args) => { calls.push({ name: 'scout', args }); return [{ issueKey: 'S2', file: 'src/b.ts', instruction: 'Fix B.' }]; },
     runJob: async (...args) => { calls.push({ name: 'runJob', args }); return { ...result, result: { ...result.result, issueKey: args[1].issueKey } }; },
     now,
@@ -231,6 +232,34 @@ test('a malformed-review rejection leaves the job open and the night continues',
     deepEqual(attempted, ['S1', 'S2']);
     equal((await currentShift(options(directory, dependencies)))?.status, 'finished');
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('scan skips open and merged crew pull requests and an already-attempted scout result cannot loop', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-existing-prs-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const issues = [1, 2, 3].map((number) => ({ ...issue, key: `S${number}`, component: `repo:src/s${number}.ts` }));
+  const { calls, dependencies } = harness({
+    searchIssues: async () => issues,
+    listCrewPullRequests: async () => [
+      { number: 1, title: 'Open', state: 'open', merged_at: null, head: { ref: 'crew/S1' } },
+      { number: 2, title: 'Merged', state: 'closed', merged_at: '2026-04-01T00:00:00Z', head: { ref: 'crew/S2' } },
+      { number: 3, title: 'Dropped', state: 'closed', merged_at: null, head: { ref: 'crew/S3' } },
+    ],
+    scout: async (available, attempted) => {
+      deepEqual(available.map((candidate) => candidate.key), ['S3']);
+      deepEqual([...attempted].sort(), ['S1', 'S2']);
+      dependencies.now = () => new Date('2026-04-02T01:00:00.000Z');
+      return [{ issueKey: 'S2', file: 'src/s2.ts', instruction: 'Fix S2 again.' }];
+    },
+    runJob: async () => { throw new Error('An existing crew pull request must not run again.'); },
+  }, directory);
+  await runNightShift(config, options(directory, dependencies));
+  equal(calls.some((call) => call.name === 'runJob'), false);
+  const outcomes = calls.filter((call) => call.name === 'log').map((call) => String(call.args[3]));
+  equal(outcomes.includes('skipped 2 with an existing crew pull request'), true);
+  equal(outcomes.some((outcome) => outcome === 'Selected 0 jobs (0 skipped as already tried) from 3 issues.'), true);
+  const persisted = JSON.parse(await readFile(path.join(directory, 'night-run', 'attempted-jobs.json'), 'utf8')) as { attemptedJobs: string[] };
+  deepEqual(persisted.attemptedJobs.sort(), ['S1', 'S2']);
 });
 
 test('the scout parser accepts one fence and fails closed on prose around a fence', () => {

@@ -8,6 +8,7 @@ import { appendJsonlLine, readJsonFile, readJsonlFile, writeJsonFile } from './s
 import { logEvent, startHeartbeat, stopHeartbeat } from './nightlog.js';
 import { runJob, type EffectRecord, type JobCheckpoint, type JobExecution, type JobInput, type JobOptions, type JobResult } from './job.js';
 import { searchIssues, type SonarIssue } from './sonar.js';
+import { crewIssueKeysWithPullRequests, githubConfigFrom, listCrewPullRequests, type PullRequest } from './github.js';
 import { writeMorningReports, type LedgerEntry, type TokenUsage } from './report.js';
 import { defaultNightlyDependencies, Nightly, readNightlyState, type NightlyDependencies } from './nightly.js';
 import { parseModelJson } from './model-json.js';
@@ -23,6 +24,7 @@ export interface ShiftState {
 
 export interface CrewDependencies {
   searchIssues: (projectKey: string) => Promise<SonarIssue[]>;
+  listCrewPullRequests: () => Promise<PullRequest[]>;
   scout: (issues: readonly SonarIssue[], attemptedJobs: Set<string>) => Promise<NightJob[]>;
   runJob: (config: Config, input: JobInput, options?: JobOptions) => Promise<JobExecution>;
   jobOptions: (runId: string, input: JobInput) => JobOptions;
@@ -94,8 +96,8 @@ function responseContent(value: unknown): string {
   return value.map((part) => typeof part === 'object' && part !== null && 'text' in part && typeof part.text === 'string' ? part.text : '').join('');
 }
 
-export function rankedJobs(issues: readonly SonarIssue[], answer: string): NightJob[] {
-  const selected = selectSafeJobs(issues);
+export function rankedJobs(issues: readonly SonarIssue[], answer: string, excludedIssueKeys: Set<string> = new Set()): NightJob[] {
+  const selected = selectSafeJobs(issues, 20, excludedIssueKeys);
   let parsed: unknown;
   try { parsed = parseModelJson(answer); } catch { return selected.jobs; }
   if (typeof parsed !== 'object' || parsed === null || !('ranked' in parsed) || !Array.isArray(parsed.ranked)) return selected.jobs;
@@ -144,14 +146,16 @@ function defaultDependencies(config: Config, runId: string, options: CrewOptions
   const nightlyDependencies = options.dependencies?.nightlyDependencies;
   return {
     searchIssues,
+    listCrewPullRequests: () => listCrewPullRequests(30_000, githubConfigFrom(config)),
     scout: async (issues, attemptedJobs) => {
       const base = modelProviders(config, options.providers).find((candidate) => candidate.id === 'crew-scout');
       if (base === undefined) throw new Error('Missing scout model provider.');
       const provider = ledgerModelProvider(base, runId, undefined, record);
-      // Pass the attempted jobs to selectSafeJobs to exclude them during selection
       const selected = selectSafeJobs(issues, 20, attemptedJobs);
+      if (selected.jobs.length === 0) return [];
       const result = await runAgent(createScoutAgent(config, provider), JSON.stringify(selected), { providers: [provider] });
-      return rankedJobs(issues, responseContent(result.content));
+      const selectedKeys = new Set(selected.jobs.map((job) => job.issueKey));
+      return rankedJobs(issues.filter((issue) => selectedKeys.has(issue.key)), responseContent(result.content), attemptedJobs);
     },
     runJob,
     jobOptions: (jobRunId, input) => ({
@@ -286,60 +290,35 @@ async function runShift(config: Config, options: CrewOptions, resumeOnly: boolea
 }
 
 async function nightLoop(config: Config, runId: string, options: CrewOptions, deps: CrewDependencies, deadline: number, attemptedJobs: Set<string>): Promise<void> {
-  const completed = new Set<string>();
   let consecutiveZeroScans = 0;
-  
-  // Save attempted jobs periodically
-  const saveAttemptedJobsPeriodically = async () => {
-    await writeAttemptedJobs(path.join(runsDirectory(options), runId), attemptedJobs);
-  };
-  
-  let lastSaveTime = Date.now();
-  const SAVE_INTERVAL_MS = 30000; // Save every 30 seconds
-  
   while (deps.now().getTime() < deadline) {
     if (!await deps.nightly.budget()) return;
     const issues = await deps.searchIssues(config.sonarProjectKey);
     await deps.log(runId, null, 'scan', `Found ${issues.length} issues for project ${config.sonarProjectKey}.`);
-    
-    // Track consecutive zero scans
-    if (issues.length === 0) {
-      consecutiveZeroScans++;
-      if (consecutiveZeroScans >= 3) {
-        await deps.log(runId, null, 'scan', `WARNING: Found zero issues ${consecutiveZeroScans} times in a row for project ${config.sonarProjectKey}.`);
-      }
-    } else {
-      consecutiveZeroScans = 0; // Reset counter when issues are found
-    }
-    
-    // Select jobs excluding previously attempted ones and those already accepted tonight
-    const jobs = await deps.scout(issues, attemptedJobs);
-    const filteredJobs = jobs.filter((job) => !completed.has(job.issueKey) && !deps.nightly.snapshot.acceptedIssueKeys.includes(job.issueKey));
-    const skippedAsCompleted = jobs.length - filteredJobs.length;
-    const skippedAsAlreadyAccepted = jobs.filter((job) => deps.nightly.snapshot.acceptedIssueKeys.includes(job.issueKey)).length;
-    await deps.log(runId, null, 'scan', `Selected ${filteredJobs.length} jobs (${skippedAsCompleted} skipped as already completed, ${skippedAsAlreadyAccepted} skipped as already accepted tonight) from ${issues.length} issues.`);
-    if (filteredJobs.length === 0) {
+    const existingPullRequests = await deps.listCrewPullRequests();
+    const existingKeys = crewIssueKeysWithPullRequests(existingPullRequests);
+    const withExistingPr = issues.filter((issue) => existingKeys.has(issue.key));
+    if (withExistingPr.length > 0) await deps.log(runId, null, 'scan', `skipped ${withExistingPr.length} with an existing crew pull request`);
+    const availableIssues = issues.filter((issue) => !existingKeys.has(issue.key));
+    const skippedAsAlreadyTried = availableIssues.filter((issue) => attemptedJobs.has(issue.key) || deps.nightly.snapshot.acceptedIssueKeys.includes(issue.key)).length;
+    for (const key of existingKeys) attemptedJobs.add(key);
+    await writeAttemptedJobs(path.join(runsDirectory(options), runId), attemptedJobs);
+    consecutiveZeroScans = issues.length === 0 ? consecutiveZeroScans + 1 : 0;
+    if (consecutiveZeroScans >= 3) await deps.log(runId, null, 'scan', `WARNING: Found zero issues ${consecutiveZeroScans} times in a row for project ${config.sonarProjectKey}.`);
+    const jobs = (await deps.scout(availableIssues, attemptedJobs)).filter((job) => !attemptedJobs.has(job.issueKey) && !existingKeys.has(job.issueKey) && !deps.nightly.snapshot.acceptedIssueKeys.includes(job.issueKey));
+    await deps.log(runId, null, 'scan', `Selected ${jobs.length} jobs (${skippedAsAlreadyTried} skipped as already tried) from ${issues.length} issues.`);
+    if (jobs.length === 0) {
       await deps.sleep(deps.rescanIntervalMs);
       continue;
     }
-    for (const job of filteredJobs) {
+    for (const job of jobs) {
       if (deps.now().getTime() >= deadline) return;
       if (!await deps.nightly.budget()) return;
-      await executeJob(config, { ...job, runId: options.runId ?? 'current' }, options, deps);
-      completed.add(job.issueKey);
       attemptedJobs.add(job.issueKey);
-    }
-    
-    // Periodically save attempted jobs
-    const currentTime = Date.now();
-    if (currentTime - lastSaveTime > SAVE_INTERVAL_MS) {
-      await saveAttemptedJobsPeriodically();
-      lastSaveTime = currentTime;
+      await writeAttemptedJobs(path.join(runsDirectory(options), runId), attemptedJobs);
+      await executeJob(config, { ...job, runId: options.runId ?? 'current' }, options, deps);
     }
   }
-  
-  // Final save of attempted jobs
-  await writeAttemptedJobs(path.join(runsDirectory(options), runId), attemptedJobs);
 }
 
 export async function runNightShift(config: Config, options: CrewOptions = {}): Promise<void> {

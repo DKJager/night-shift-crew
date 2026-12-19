@@ -132,6 +132,14 @@ test('personal-token cache entries do not cross between credentials', async () =
   equal(sharedGitHubTokenProvider({ ...first }), sharedGitHubTokenProvider(first));
 });
 
+test('GitHub App token errors include the response message and every errors entry', async () => {
+  const provider = createGitHubTokenProvider(config, {
+    fetch: async () => response({ message: 'Validation Failed', errors: [{ message: 'Installation access denied.' }] }, 422),
+    readKeyFile: async () => pem,
+  });
+  await rejects(provider.token(), /422 Fake.*Validation Failed.*Installation access denied/);
+});
+
 test('token responses must contain a token and a real expiry', async () => {
   for (const body of [{ expires_at: '2026-04-03T01:00:00Z' }, { token: 'secret' }, { token: 'secret', expires_at: 'not-a-date' }]) {
     await rejects(createGitHubTokenProvider(config, { fetch: async () => response(body), readKeyFile: async () => pem }).token(), /GitHub token response/);

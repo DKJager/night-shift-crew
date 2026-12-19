@@ -62,7 +62,11 @@ export function selectSafeJobs(issues: readonly SonarIssue[], limit = 20, exclud
       continue;
     }
     if (jobs.length < limit) {
-      jobs.push({ issueKey: issue.key, rule: issue.rule, message: issue.message, file, instruction: `Fix ${issue.rule}: ${issue.message} in ${file}${issue.line > 0 ? ` near line ${issue.line}` : ''}. Change only this file and do not edit tests.` });
+      const line = issue.line > 0 ? `only the lines of this issue (line ${issue.line})` : 'only the lines of this issue';
+      jobs.push({
+        issueKey: issue.key, rule: issue.rule, message: issue.message, file,
+        instruction: `Fix ${issue.rule}: ${issue.message}\nEdit only ${file}; edit ${line}. Do not search for or change the same pattern elsewhere. Do not edit tests or any other file.`,
+      });
     }
   }
   return { jobs, rejected };

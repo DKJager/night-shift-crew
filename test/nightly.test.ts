@@ -73,6 +73,56 @@ test('restart reuses the nightly branch and updates the same PR after three acce
   equal(nightly.snapshot.prNumber, '41');
 });
 
+test('nightly publication failures are logged and retried on the next accepted merge', async (context) => {
+  let openAttempts = 0;
+  const { directory, nightly, calls, entries } = await harness({
+    openPullRequest: async (...args) => {
+      calls.push({ name: 'openPullRequest', args });
+      openAttempts += 1;
+      if (openAttempts === 1) throw new Error('422 Validation Failed; errors: no commits');
+      return '52';
+    },
+  });
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await nightly.accepted('S1');
+  await nightly.publish();
+  equal(nightly.snapshot.prNumber, null);
+  equal(entries.some((entry) => entry.kind === 'nightly' && entry.outcome === 'publish_failed' && entry.reason?.includes('retried at the next merge')), true);
+  await nightly.accepted('S2');
+  equal(openAttempts, 2, 'the next accepted merge retries a failed publication');
+  equal(nightly.snapshot.prNumber, '52');
+  equal(nightly.snapshot.publishedAcceptedFixes, 2);
+});
+
+test('nightly pull-request update failures do not escape and are retried on the next merge', async (context) => {
+  let updates = 0;
+  const { directory, nightly, entries } = await harness({
+    findPullRequest: async () => ({ number: 41, title: 'Night', state: 'open', merged_at: null, head: { ref: 'night/2026-04-02' }, body: 'old evidence' }),
+    updatePullRequest: async () => { updates += 1; if (updates === 1) throw new Error('GitHub API error: 422 Validation Failed'); },
+  });
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await nightly.accepted('S1');
+  await nightly.publish();
+  await nightly.accepted('S2');
+  equal(updates, 2);
+  equal(nightly.snapshot.publishedAcceptedFixes, 2);
+  equal(entries.some((entry) => entry.kind === 'nightly' && entry.outcome === 'publish_failed' && entry.reason?.includes('update')), true);
+});
+
+test('a nightly PR lookup failure is logged and retried on the next accepted merge', async (context) => {
+  let lookups = 0;
+  const { directory, nightly, entries } = await harness({
+    findPullRequest: async () => { lookups += 1; if (lookups === 1) throw new Error('GitHub temporarily unavailable'); return null; },
+  });
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await nightly.accepted('S1');
+  await nightly.publish();
+  await nightly.accepted('S2');
+  equal(lookups, 2);
+  equal(nightly.snapshot.prNumber, '41');
+  equal(entries.some((entry) => entry.kind === 'nightly' && entry.outcome === 'publish_failed' && entry.reason?.includes('look up')), true);
+});
+
 test('restoring accepted fixes never publishes before pending jobs resume', async (context) => {
   const { directory, nightly, calls } = await harness();
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -81,6 +131,17 @@ test('restoring accepted fixes never publishes before pending jobs resume', asyn
   await nightly.restoreAccepted(entries);
   equal(nightly.snapshot.acceptedFixes, 3);
   equal(calls.some((call) => call.name === 'openPullRequest' || call.name === 'updatePullRequest'), false);
+});
+
+test('a recorded publication failure is retried after resume on the next accepted merge', async (context) => {
+  const { directory, nightly } = await harness();
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await nightly.restoreAccepted([
+    { timestamp: '2026-04-02T23:00:00.000Z', kind: 'job', outcome: 'merged', issueKey: 'S1' },
+    { timestamp: '2026-04-02T23:01:00.000Z', kind: 'nightly', outcome: 'publish_failed', reason: 'Could not open the nightly pull request.' },
+  ]);
+  await nightly.accepted('S2');
+  equal(nightly.snapshot.prNumber, '41');
 });
 
 test('an existing PR is adopted before its gate is checked and an empty shift opens nothing', async (context) => {

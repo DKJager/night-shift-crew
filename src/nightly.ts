@@ -2,7 +2,7 @@ import path from 'node:path';
 import { appendJsonlLine, readJsonFile, writeJsonFile } from './store.js';
 import { logEvent } from './nightlog.js';
 import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from './git.js';
-import { findPullRequest, githubConfigFrom, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
+import { findPullRequest, githubConfigFrom, isNothingToPublish, NOTHING_TO_PUBLISH, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
 import { getQualityGateDetails, NOT_READY_GATE_TIMEOUT_MS, type QualityGateDetails } from './sonar.js';
 import type { Config } from './config.js';
 import type { LedgerEntry } from './report.js';
@@ -66,6 +66,7 @@ export class Nightly {
   readonly branch: string;
   private state: NightlyState;
   private pending: Promise<void> = Promise.resolve();
+  private publicationFailed = false;
 
   constructor(
     private readonly config: Config,
@@ -196,7 +197,7 @@ export class Nightly {
       this.state.acceptedIssueKeys.push(issueKey);
       this.state.acceptedFixes = this.state.acceptedIssueKeys.length;
       await this.save();
-      if (this.state.acceptedFixes - this.state.publishedAcceptedFixes >= 3) await this.publishNow();
+      if (this.publicationFailed || this.state.acceptedFixes - this.state.publishedAcceptedFixes >= 3) await this.publishNow();
     });
   }
 
@@ -207,6 +208,7 @@ export class Nightly {
       if (accepted.length === this.state.acceptedIssueKeys.length) return;
       this.state.acceptedIssueKeys = accepted;
       this.state.acceptedFixes = accepted.length;
+      this.publicationFailed = entries.some((entry) => entry.kind === 'nightly' && entry.outcome === 'publish_failed');
       await this.save();
     });
   }
@@ -216,12 +218,19 @@ export class Nightly {
   }
 
   private async publishNow(): Promise<void> {
+    this.publicationFailed = false;
     if (this.state.acceptedFixes === 0 && this.state.prNumber === null) {
       await this.deps.log(null, 'nightly', 'No accepted fixes; no empty nightly pull request was opened.');
       return;
     }
     await this.observeBaseBranch();
-    let existing = await this.deps.findPullRequest(this.branch, 30_000);
+    let existing: PullRequest | null;
+    try {
+      existing = await this.deps.findPullRequest(this.branch, 30_000);
+    } catch (error) {
+      await this.publishFailure('find', error);
+      return;
+    }
     if (isClosed(existing)) {
       await this.stop('The nightly pull request is closed or merged; a person must create the next nightly shift.');
       return;
@@ -230,11 +239,27 @@ export class Nightly {
     await this.deps.record({ kind: 'effect', outcome: 'intent', reason: `nightly-pull-request:${this.branch}` });
     if (existing !== null && this.state.prNumber !== null) {
       if (existing.body !== nightlyBody(this.state, this.config.baseBranch)) {
-        await this.deps.updatePullRequest(this.state.prNumber, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000);
-        this.state.prUpdatedAt = this.deps.now().toISOString();
+        try {
+          await this.deps.updatePullRequest(this.state.prNumber, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000);
+          this.state.prUpdatedAt = this.deps.now().toISOString();
+        } catch (error) {
+          await this.publishFailure('update', error);
+          return;
+        }
       }
     } else {
-      const number = await this.deps.openPullRequest(this.branch, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000, this.config.baseBranch);
+      let number: string;
+      try {
+        number = await this.deps.openPullRequest(this.branch, nightlyTitle(this.branch), nightlyBody(this.state, this.config.baseBranch), 30_000, this.config.baseBranch);
+      } catch (error) {
+        if (isNothingToPublish(error)) {
+          await this.deps.record({ kind: 'nightly', outcome: NOTHING_TO_PUBLISH, branch: this.branch, reason: `${this.branch} has no commits ahead of ${this.config.baseBranch}; no nightly pull request is needed.` });
+          await this.deps.log(null, 'nightly', NOTHING_TO_PUBLISH);
+          return;
+        }
+        await this.publishFailure('open', error);
+        return;
+      }
       this.state.prNumber = number;
       this.state.prUrl = `https://github.com/${this.config.githubOwner}/${this.config.githubRepo}/pull/${number}`;
       this.state.prUpdatedAt = this.deps.now().toISOString();
@@ -245,6 +270,16 @@ export class Nightly {
     await this.save();
     await this.deps.record({ kind: 'nightly', outcome: 'published', prNumber: this.state.prNumber ?? undefined, prUrl: this.state.prUrl ?? undefined, branch: this.branch, reason: `Human sign-off required before merge to ${this.config.baseBranch}.` });
     await this.deps.log(null, 'nightly', `PR #${this.state.prNumber ?? 'unknown'} awaits human sign-off.`);
+  }
+
+  private async publishFailure(operation: 'find' | 'open' | 'update', error: unknown): Promise<void> {
+    this.publicationFailed = true;
+    const detail = error instanceof Error ? error.message : String(error);
+    const operationText = operation === 'find' ? 'look up' : operation;
+    const reason = `Could not ${operationText} the nightly pull request: ${detail}. It will be retried at the next merge; the shift continues.`;
+    await this.deps.record({ kind: 'nightly', outcome: 'publish_failed', branch: this.branch, reason });
+    await this.deps.log(null, 'nightly', reason);
+    await this.save();
   }
 }
 
