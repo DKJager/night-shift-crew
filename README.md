@@ -180,7 +180,42 @@ The exam needs only `OMEGA_API_KEY`, `OMEGA_MODEL_ENDPOINT`, `REVIEWER_MODEL`, `
 
 - **Reviewer exam:** Four runs against the live reviewer model covered 17 cases each: 11 bad fixes and 6 good fixes. All 11 bad fixes were caught in every run. Good fixes wrongly rejected were **0, 0, 0, and 1 of 6**, respectively. There were no unreadable answers. This is a small set.
 - **Pull-the-plug test:** The full test passed at **33 of 33 kill points in 168 seconds** on a fresh clone. It uses simulated GitHub and SonarQube services, not live services.
-- **No overnight run against live GitHub and SonarQube has happened yet.**
+
+### Official run 4
+
+Official run 4 is the submitted 6-hour run. It ran unattended on Saturday, 19 December 2026, from 7:53 AM to 1:54 PM Pacific (6 h 1 m), at crew commit `66ec402`, against live GitHub (`DKJager/validator.js`) and live SonarQube Cloud (project `DKJager_validator.js`).
+
+- Jobs tried: **105**.
+- Fixes merged into the nightly branch: **60**.
+- Left open for a human: **14**.
+- Dropped: **31**.
+- Model tokens: **55,478**.
+- Crashes: **0**.
+
+[Nightly pull request #20](https://github.com/DKJager/validator.js/pull/20) (`night/2026-12-19` into `master`) waits for human sign-off. The crew never changed `master`.
+
+### Earlier live runs
+
+- **Official run 1 (18 Dec):** Crashed after 11 minutes when one job failed.
+- **Official run 2 (18 Dec):** Ran for 6 h 0 m with no crash; 20 jobs were tried and 7 fixes were merged, then the crew was idle for most of the night.
+- **Official run 3 (18-19 Dec):** Crashed after 12 minutes on a GitHub 422 when opening a pull request.
+
+Five live rehearsals came before these official runs.
+
+### Bugs found by the live runs
+
+- Scanning used the repository name as the Sonar project key; fixed in `00c8295`.
+- The pull request gate check used the wrong Sonar project key; fixed in `b1e6613`, which also set the crew's own commit identity.
+- A `NOT_READY` Sonar gate ended the shift; fixed in `659cdf4`.
+- One failing job ended the whole night; fixed in `0324a54`.
+- Job selection starved and the crew went idle; fixed in `cb95a93`.
+- GitHub 422 on an existing pull request ended the night; fixed in `66ec402`.
+
+The offline chaos test uses simulated services, so these bugs needed live runs to find.
+
+### Run evidence
+
+Official run 4 evidence is in [docs/runs/official-run-4/](docs/runs/official-run-4/): [night-shift.log](docs/runs/official-run-4/night-shift.log), [morning-report.md](docs/runs/official-run-4/morning-report.md), [nightly.json](docs/runs/official-run-4/nightly.json), [shift.json](docs/runs/official-run-4/shift.json), [attempted-jobs.json](docs/runs/official-run-4/attempted-jobs.json), and [official4.log](docs/runs/official-run-4/official4.log). See also [nightly pull request #20](https://github.com/DKJager/validator.js/pull/20).
 
 ## Pull-The-Plug Test
 
