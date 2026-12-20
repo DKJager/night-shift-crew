@@ -139,3 +139,6 @@ Before starting each job, read the nightly pull request's gate conditions. If an
    (d) Keep the reviewer exam and pull-the-plug lines that are already there, unchanged.
    (e) Add a short "Run evidence" paragraph linking docs/runs/official-run-4/ (night-shift.log, morning-report.md, nightly.json, shift.json, attempted-jobs.json, official4.log) and pull request https://github.com/DKJager/validator.js/pull/20.
 26. Only README.md changes in this stage. Do not edit src/, test/ or any other file. The evidence folder is copied by the build script, not by you.
+
+## Amendments, fifteenth set (run log location)
+27. RUN LOG IN runs/. The submission form asks for "the log in your repo's runs/ folder". The evidence now lives in runs/official-run-4/ at the repository root (the build script adds it with git add -f, because .gitignore ignores runs/ and *.log). In README.md change every link to docs/runs/official-run-4/ so it points to runs/official-run-4/ instead, and say in one sentence that runs/ is otherwise ignored because the crew writes its working files there. Edit README.md only.

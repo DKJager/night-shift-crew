@@ -215,7 +215,7 @@ The offline chaos test uses simulated services, so these bugs needed live runs t
 
 ### Run evidence
 
-Official run 4 evidence is in [docs/runs/official-run-4/](docs/runs/official-run-4/): [night-shift.log](docs/runs/official-run-4/night-shift.log), [morning-report.md](docs/runs/official-run-4/morning-report.md), [nightly.json](docs/runs/official-run-4/nightly.json), [shift.json](docs/runs/official-run-4/shift.json), [attempted-jobs.json](docs/runs/official-run-4/attempted-jobs.json), and [official4.log](docs/runs/official-run-4/official4.log). See also [nightly pull request #20](https://github.com/DKJager/validator.js/pull/20).
+Official run 4 evidence is in [runs/official-run-4/](runs/official-run-4/): [night-shift.log](runs/official-run-4/night-shift.log), [morning-report.md](runs/official-run-4/morning-report.md), [nightly.json](runs/official-run-4/nightly.json), [shift.json](runs/official-run-4/shift.json), [attempted-jobs.json](runs/official-run-4/attempted-jobs.json), and [official4.log](runs/official-run-4/official4.log). The `runs/` folder is otherwise ignored because the crew writes its working files there. See also [nightly pull request #20](https://github.com/DKJager/validator.js/pull/20).
 
 ## Pull-The-Plug Test
 
