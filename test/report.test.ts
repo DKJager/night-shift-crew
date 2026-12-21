@@ -116,6 +116,67 @@ test('report files contain the same validated ledger projection', async () => {
   }
 });
 
+test('a kill followed by a finished resume is reported in Markdown and HTML', async () => {
+  const stopped = [
+    entry('shift', 'started', '2026-12-21T22:00:00.000Z'),
+    entry('job', 'tried', '2026-12-21T22:10:00.000Z', { issueKey: 'S1' }),
+    entry('resume', 'started', '2026-12-21T22:20:00.000Z', { issueKey: 'S1', location: 'S1: publish' }),
+    entry('job', 'merged', '2026-12-21T22:25:00.000Z', { issueKey: 'S1', reason: 'All four merge conditions passed.' }),
+    entry('resume', 'finished', '2026-12-21T22:26:00.000Z', { issueKey: 'S1', location: 'S1: publish' }),
+    entry('shift', 'finished', '2026-12-21T22:30:00.000Z'),
+  ];
+  const data = ledgerReport(stopped);
+  equal(data.crashes.length, 1);
+  equal(data.crashes[0]?.time, '2026-12-21T22:10:00.000Z');
+  equal(data.crashes[0]?.location, 'stopped abruptly (no crash entry was written); resumed at S1: publish; resume finished');
+  const markdown = await generateMarkdownReport(stopped);
+  ok(markdown.includes('2026-12-21T22:10:00.000Z: stopped abruptly (no crash entry was written); resumed at S1: publish; resume finished'));
+  ok((await generateHtmlReport(stopped)).includes('2026-12-21T22:10:00.000Z: stopped abruptly (no crash entry was written); resumed at S1: publish; resume finished'));
+});
+
+test('one resume of two jobs is one abrupt stop in both reports', async () => {
+  const stopped = [
+    entry('shift', 'started', '2026-12-21T22:00:00.000Z'),
+    entry('job', 'tried', '2026-12-21T22:01:00.000Z', { issueKey: 'S1' }),
+    entry('resume', 'started', '2026-12-21T22:02:00.000Z', { issueKey: 'S1', location: 'S1: publish' }),
+    entry('resume', 'finished', '2026-12-21T22:03:00.000Z', { issueKey: 'S1', location: 'S1: publish' }),
+    entry('job', 'tried', '2026-12-21T22:04:00.000Z', { issueKey: 'S2' }),
+    entry('resume', 'started', '2026-12-21T22:05:00.000Z', { issueKey: 'S2', location: 'S2: gate' }),
+    entry('resume', 'finished', '2026-12-21T22:06:00.000Z', { issueKey: 'S2', location: 'S2: gate' }),
+    entry('shift', 'finished', '2026-12-21T22:07:00.000Z'),
+  ];
+  const data = ledgerReport(stopped);
+  equal(data.crashes.length, 1);
+  equal(data.crashes[0]?.time, '2026-12-21T22:01:00.000Z');
+  ok(data.crashes[0]?.location.includes('resumed at S1: publish and S2: gate'));
+  ok(data.crashes[0]?.location.includes('resumes finished'));
+  const markdown = await generateMarkdownReport(stopped);
+  const html = await generateHtmlReport(stopped);
+  equal(markdown.split('stopped abruptly (no crash entry was written)').length - 1, 1);
+  equal(html.split('stopped abruptly (no crash entry was written)').length - 1, 1);
+  for (const text of ['S1: publish', 'S2: gate', 'resumes finished']) {
+    ok(markdown.includes(text));
+    ok(html.includes(text));
+  }
+});
+
+test('a recorded crash and its resume are shown once', () => {
+  const data = ledgerReport(ledger);
+  equal(data.crashes.length, 1);
+  equal(data.crashes[0]?.time, '2026-04-01T22:40:00.000Z');
+  equal(data.crashes[0]?.location, 'S1: review; resumed at S1: review');
+});
+
+test('a clean shift still records no crashes or resumes', async () => {
+  const clean = [
+    entry('shift', 'started', '2026-12-21T22:00:00.000Z'),
+    entry('shift', 'finished', '2026-12-21T22:30:00.000Z'),
+  ];
+  deepEqual(ledgerReport(clean).crashes, []);
+  ok((await generateMarkdownReport(clean)).includes('## Crashes and resumption\n\n- None recorded.'));
+  ok((await generateHtmlReport(clean)).includes('<h2>Crashes and resumption</h2><ul><li>None recorded.</li></ul>'));
+});
+
 test('zero and missing measurements are distinguished and HTML is escaped', async () => {
   const simple = [entry('shift', 'started', '2026-01-01T00:00:00.000Z'), entry('tokens', 'reported', '2026-01-01T00:01:00.000Z', { tokens: { totalTokens: 0 } })];
   const data = ledgerReport(simple, new Date('2026-01-01T00:00:30.000Z'));

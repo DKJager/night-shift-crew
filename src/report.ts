@@ -151,6 +151,50 @@ function tokenTotal(usage: TokenUsage): number {
   return usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) + (usage.reasoningTokens ?? 0);
 }
 
+interface CrashResumption {
+  time: string;
+  crashLocation?: string;
+  locations: string[];
+  outcomes: string[];
+}
+
+function crashResumptions(entries: readonly LedgerEntry[]): MorningReportData['crashes'] {
+  const incidents: CrashResumption[] = [];
+  let current: CrashResumption | undefined;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.kind === 'crash') {
+      current = { time: entry.timestamp, crashLocation: entry.location ?? '', locations: [], outcomes: [] };
+      incidents.push(current);
+      continue;
+    }
+    if (entry.kind !== 'resume') continue;
+    if (current === undefined) {
+      if (entry.outcome !== 'started') continue;
+      current = { time: entries[index - 1]?.timestamp ?? entry.timestamp, locations: [], outcomes: [] };
+      incidents.push(current);
+    }
+    if (entry.location !== undefined && !current.locations.includes(entry.location)) current.locations.push(entry.location);
+    if (['finished', 'failed'].includes(entry.outcome)) current.outcomes.push(entry.outcome);
+  }
+  return incidents.map(formatCrashResumption);
+}
+
+function formatCrashResumption(incident: CrashResumption): { time: string; location: string } {
+  if (incident.crashLocation !== undefined) {
+    const resumption = incident.locations.length === 0 ? 'no resume recorded' : `resumed at ${incident.locations.join(' and ')}`;
+    return { time: incident.time, location: `${incident.crashLocation}; ${resumption}` };
+  }
+  const location = incident.locations.length === 0 ? 'location not recorded' : incident.locations.join(' and ');
+  return { time: incident.time, location: `stopped abruptly (no crash entry was written); resumed at ${location}${resumeOutcome(incident)}` };
+}
+
+function resumeOutcome(incident: CrashResumption): string {
+  if (incident.outcomes.includes('failed')) return '; resume failed';
+  const complete = incident.outcomes.length === incident.locations.length && incident.outcomes.every((outcome) => outcome === 'finished');
+  if (!complete || incident.outcomes.length === 0) return '';
+  return incident.outcomes.length === 1 ? '; resume finished' : '; resumes finished';
+}
+
 export function ledgerReport(entries: readonly LedgerEntry[], now?: Date): MorningReportData {
   const started = entries.find((entry) => entry.kind === 'shift' && entry.outcome === 'started');
   if (started === undefined) throw new Error('Cannot report a shift without its ledger start time.');
@@ -163,8 +207,7 @@ export function ledgerReport(entries: readonly LedgerEntry[], now?: Date): Morni
     throw new Error('Cannot report an unfinished shift without a valid report time after its start.');
   }
   const settled = [...latestSettlements(entries).values()];
-  const crashes = entries.filter((entry) => entry.kind === 'crash').map((entry) => ({ time: entry.timestamp, location: entry.location ?? '' }));
-  const resumes = entries.filter((entry) => entry.kind === 'resume').map((entry) => ({ time: entry.timestamp, location: entry.location ?? '' }));
+  const crashes = crashResumptions(entries);
   const counts = { merged: 0, open: 0, dropped: 0 };
   for (const entry of settled) {
     if (entry.outcome === 'merged') counts.merged += 1;
@@ -193,7 +236,7 @@ export function ledgerReport(entries: readonly LedgerEntry[], now?: Date): Morni
   return {
     shiftTimes: `${started.timestamp} – ${end}`,
     hoursWorked: elapsed(Date.parse(started.timestamp), Date.parse(end)),
-    crashes: crashes.map((crash, index) => ({ ...crash, location: resumes[index] === undefined ? `${crash.location}; no resume recorded` : `${crash.location}; resumed at ${resumes[index]?.location}` })),
+    crashes,
     jobs: { tried: tried.size, merged: counts.merged, open: counts.open, dropped: counts.dropped },
     settlements,
     issuesClosed: counts.merged,

@@ -149,3 +149,11 @@ Before starting each job, read the nightly pull request's gate conditions. If an
    (b) If that refresh fails before a job, that job is dropped with the real reason; it must not end the shift (keep the job isolation of the earlier amendments).
    (c) Add a regression test with real temporary git repositories: a bare remote that has only master, a clone made before the nightly branch exists, then nightly setup, then createWorktree from origin/<nightly> must succeed. The test must fail on the code before this change.
    (d) All existing tests and the chaos proof must still pass. Do not weaken, skip or delete any test. Do not change README.md.
+
+## Amendments, seventeenth set (a killed shift must appear in the morning report)
+29. ABRUPT STOPS IN THE REPORT. Live test on 21 Dec 2026: the whole crew was killed with SIGKILL while a job was in its publish step, `resume` finished that job and it merged, but the morning report said "Crashes and resumption: None recorded." Cause: a killed process cannot write a `crash` ledger entry, and src/report.ts builds that section only from `crash` entries, although the ledger holds `resume` entries.
+   (a) In src/report.ts, a `resume` entry with outcome `started` that is not matched to an earlier `crash` entry is an abrupt stop. List it in "Crashes and resumption" with the time of the last ledger entry written before the resume, the words "stopped abruptly (no crash entry was written)", and "resumed at <location>", plus whether that resume finished or failed when the ledger says so. Several jobs resumed by one `resume` command belong to one abrupt stop, not several.
+   (b) A shift with a normal `crash` entry followed by its resume must still be shown once, not twice. A shift with no crash and no resume must still say "None recorded."
+   (c) The Markdown and the HTML report must show the same facts.
+   (d) Add tests for: kill then resume finished; kill then resume of two jobs; crash entry plus resume; clean shift. The first two must fail on the code before this change.
+   (e) All existing tests and the chaos proof must still pass. Do not weaken, skip or delete any test. Do not change README.md. Do not touch the runs/ folder.
