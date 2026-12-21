@@ -30,7 +30,7 @@ import { logEvent } from './nightlog.js';
 import { createCrewAgents, type NightJob, type ReviewDecision } from './agents.js';
 import { runTirion, type TirionResult } from './tirion.js';
 import { checkChangedFiles, checkDiffLimits, prepareWorktree as runPrepareCommand, runTests } from './checks.js';
-import { addWorktree, branchExistsOnOrigin, commit, createWorktree, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
+import { addWorktree, branchExistsOnOrigin, commit, createWorktree, fetchNightlyBranch, getCommitSha, getDiff, getDiffStats, pruneWorktrees, push, removeWorktree, worktreeExists, type DiffStats } from './git.js';
 import { findPullRequest, githubConfigFrom, isNothingToPublish, mergePullRequest, NOTHING_TO_PUBLISH, openPullRequest, updatePullRequest, type PullRequest, type PullRequestState } from './github.js';
 import { getQualityGateDetails, NOT_READY_GATE_TIMEOUT_MS, type QualityGateStatus } from './sonar.js';
 import { evidenceSummary, initialEvidence, readEvidence, reviewEvidence, saveEvidence, type EvidenceBundle } from './evidence.js';
@@ -102,6 +102,7 @@ export interface JobDependencies {
   readonly checkChangedFiles: (timeoutMs: number, cwd: string) => Promise<boolean>;
   readonly addWorktree: (branch: string, cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly createWorktree: (branch: string, cwd: string, baseBranch: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
+  readonly fetchNightlyBranch: (branch: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly worktreeExists: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<boolean>;
   readonly removeWorktree: (cwd: string, timeoutMs: number, repositoryDir: string) => Promise<void>;
   readonly pruneWorktrees: (timeoutMs: number, repositoryDir: string) => Promise<void>;
@@ -226,6 +227,7 @@ function defaultDependencies(config: Config, input: JobInput, options: JobOption
     checkChangedFiles,
     addWorktree,
     createWorktree,
+    fetchNightlyBranch: (branch, timeoutMs, repositoryDir) => fetchNightlyBranch(branch, timeoutMs, repositoryDir, githubConfig),
     worktreeExists,
     removeWorktree,
     pruneWorktrees,
@@ -294,6 +296,7 @@ function asPullRequest(value: PullRequest | string | null): PullRequest | null {
 async function prepareWorktree(deps: JobDependencies, input: JobInput): Promise<void> {
   const branch = branchForIssue(input.issueKey);
   if (await deps.worktreeExists(deps.worktreeDir, deps.timeoutMs, deps.repositoryDir)) return;
+  await deps.fetchNightlyBranch(deps.baseBranch, deps.timeoutMs, deps.repositoryDir);
   await removeLeftoverWorktree(deps, input);
   try {
     await deps.addWorktree(branch, deps.worktreeDir, deps.timeoutMs, deps.repositoryDir);

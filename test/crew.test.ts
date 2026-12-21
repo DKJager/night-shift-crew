@@ -27,7 +27,7 @@ function fakeNightly(directory: string, overrides: Partial<NightlyDependencies> 
   const recorded: LedgerEntry[] = [];
   const deps: NightlyDependencies = {
     repositoryDir: directory, localBranchExists: async () => true, createBranch: async () => {},
-    branchExistsOnOrigin: async () => true, remoteBranchSha: async () => '0123456789abcdef0123456789abcdef01234567', push: async () => {}, findPullRequest: async () => null,
+    branchExistsOnOrigin: async () => true, remoteBranchSha: async () => '0123456789abcdef0123456789abcdef01234567', fetchNightlyBranch: async () => {}, push: async () => {}, findPullRequest: async () => null,
     openPullRequest: async () => '99', updatePullRequest: async () => {},
     getQualityGate: async () => ({ status: 'OK', conditions: [], readAt: '2026-04-02T00:00:00.000Z' }),
     record: async (entry) => { recorded.push({ ...entry, timestamp: '2026-04-02T00:00:00.000Z' }); },

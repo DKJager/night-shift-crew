@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { appendJsonlLine, readJsonFile, writeJsonFile } from './store.js';
 import { logEvent } from './nightlog.js';
-import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from './git.js';
+import { branchExistsOnOrigin, createBranch, fetchNightlyBranch, localBranchExists, push, remoteBranchSha } from './git.js';
 import { findPullRequest, githubConfigFrom, isNothingToPublish, NOTHING_TO_PUBLISH, openPullRequest, updatePullRequest, type PullRequest } from './github.js';
 import { getQualityGateDetails, NOT_READY_GATE_TIMEOUT_MS, type QualityGateDetails } from './sonar.js';
 import type { Config } from './config.js';
@@ -26,6 +26,7 @@ export interface NightlyDependencies {
   createBranch: typeof createBranch;
   branchExistsOnOrigin: typeof branchExistsOnOrigin;
   remoteBranchSha: typeof remoteBranchSha;
+  fetchNightlyBranch: typeof fetchNightlyBranch;
   push: typeof push;
   findPullRequest: (branch: string, timeoutMs: number) => Promise<PullRequest | null>;
   openPullRequest: (branch: string, title: string, body: string, timeoutMs: number, base: string) => Promise<string>;
@@ -51,6 +52,7 @@ export function defaultNightlyDependencies(config: Config, runId: string, option
   const now = options.now ?? (() => new Date());
   return {
     repositoryDir: options.repositoryDir ?? process.cwd(), localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha,
+    fetchNightlyBranch: (branch, timeoutMs, cwd) => fetchNightlyBranch(branch, timeoutMs, cwd, github),
     push: (branch, timeoutMs, cwd) => push(branch, timeoutMs, cwd, github),
     findPullRequest: (branch, timeout) => findPullRequest(branch, timeout, github),
     openPullRequest: (branch, title, body, timeout, base) => openPullRequest(branch, title, body, timeout, base, github),
@@ -130,8 +132,20 @@ export class Nightly {
         await this.deps.push(this.branch, 60_000, this.deps.repositoryDir);
       }
       await this.deps.record({ kind: 'effect', outcome: 'done', reason: `nightly-branch:${this.branch}` });
+      await this.refreshOriginAfterSetup();
       await this.deps.log(null, 'nightly', `Using ${this.branch}; ${this.config.baseBranch} requires human sign-off.`);
     });
+  }
+
+  private async refreshOriginAfterSetup(): Promise<void> {
+    try {
+      await this.deps.fetchNightlyBranch(this.branch, 60_000, this.deps.repositoryDir);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const reason = `Could not refresh origin/${this.branch} after nightly setup: ${detail}. Each job will retry the refresh before creating its worktree.`;
+      await this.deps.record({ kind: 'nightly', outcome: 'refresh_failed', branch: this.branch, reason });
+      await this.deps.log(null, 'nightly', reason);
+    }
   }
 
   budget(): Promise<boolean> {

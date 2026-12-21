@@ -142,3 +142,10 @@ Before starting each job, read the nightly pull request's gate conditions. If an
 
 ## Amendments, fifteenth set (run log location)
 27. RUN LOG IN runs/. The submission form asks for "the log in your repo's runs/ folder". The evidence now lives in runs/official-run-4/ at the repository root (the build script adds it with git add -f, because .gitignore ignores runs/ and *.log). In README.md change every link to docs/runs/official-run-4/ so it points to runs/official-run-4/ instead, and say in one sentence that runs/ is otherwise ignored because the crew writes its working files there. Edit README.md only.
+
+## Amendments, sixteenth set (first night on a new repository)
+28. FRESH NIGHTLY BRANCH. Live test on 21 Dec 2026 against a new repository (DKJager/validator-live): every job was dropped at the pick step with "fatal: invalid reference: origin/night/2026-12-21". Cause: the crew creates the nightly branch and pushes it with an authenticated URL, not through the remote named origin, so refs/remotes/origin/night/<date> never exists in the local clone. It only worked before because the nightly branch already existed on GitHub when the clone was made.
+   (a) After the nightly branch has been created or found on the remote, and again before each job's worktree is created, make refs/remotes/origin/<nightly branch> match the remote branch, using the same authenticated git transport the crew already uses for pushes (token never written to git config, never logged). Use an explicit refspec: +refs/heads/<nightly>:refs/remotes/origin/<nightly>.
+   (b) If that refresh fails before a job, that job is dropped with the real reason; it must not end the shift (keep the job isolation of the earlier amendments).
+   (c) Add a regression test with real temporary git repositories: a bare remote that has only master, a clone made before the nightly branch exists, then nightly setup, then createWorktree from origin/<nightly> must succeed. The test must fail on the code before this change.
+   (d) All existing tests and the chaos proof must still pass. Do not weaken, skip or delete any test. Do not change README.md.

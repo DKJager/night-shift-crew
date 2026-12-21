@@ -207,6 +207,22 @@ async function authenticatedRemote(config: GitHubConfig, timeoutMs: number, cwd?
   }
 }
 
+export async function fetchNightlyBranch(branchName: string, timeoutMs: number = 60000, cwd?: string, config?: import('./github.js').GitHubConfig): Promise<void> {
+  const remote = config === undefined
+    ? { arguments: ['origin'], token: undefined }
+    : await authenticatedRemote(config, timeoutMs, cwd);
+  const refspec = `+refs/heads/${branchName}:refs/remotes/origin/${branchName}`;
+  try {
+    await execFileImpl('git', ['fetch', remote.arguments[0] as string, refspec], {
+      timeout: timeoutMs,
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(remote.token === undefined ? {} : { env: gitCredentialEnvironment() }),
+    });
+  } catch (error) {
+    throw new Error(`Failed to fetch nightly branch: ${redactError(error, remote.token)}`);
+  }
+}
+
 export async function push(branchName: string, timeoutMs: number = 60000, cwd?: string, config?: import('./github.js').GitHubConfig): Promise<void> {
   const remote = config === undefined
     ? { arguments: ['origin'], token: undefined }

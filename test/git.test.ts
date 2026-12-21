@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import { deepEqual, equal, rejects } from 'node:assert';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { addWorktree, branchExistsOnOrigin, removeWorktree, getDiff, getDiffStats, commit, push, setExecFileImplementation } from '../src/git.js';
+import { addWorktree, branchExistsOnOrigin, removeWorktree, getDiff, getDiffStats, commit, fetchNightlyBranch, push, setExecFileImplementation } from '../src/git.js';
 
 test.afterEach(() => setExecFileImplementation(promisify(execFile)));
 
@@ -165,6 +165,20 @@ test('an App-authenticated HTTPS push uses the current installation token withou
   equal(pushEnvironment?.GIT_CONFIG_KEY_0, 'credential.helper');
   equal(pushEnvironment?.GIT_CONFIG_VALUE_0, '');
   equal(pushEnvironment?.GIT_TERMINAL_PROMPT, '0');
+});
+
+test('nightly fetch uses an explicit remote-tracking refspec', async () => {
+  let executedCommand: { command: string; args: string[]; options: object } | undefined;
+  setExecFileImplementation((async (command: string, args: string[], options: object) => {
+    executedCommand = { command, args, options };
+    return { stdout: '', stderr: '' };
+  }) as unknown as Parameters<typeof setExecFileImplementation>[0]);
+  await fetchNightlyBranch('night/2026-12-21', 4000, '/repo');
+  deepEqual(executedCommand, {
+    command: 'git',
+    args: ['fetch', 'origin', '+refs/heads/night/2026-12-21:refs/remotes/origin/night/2026-12-21'],
+    options: { timeout: 4000, cwd: '/repo' },
+  });
 });
 
 test('push should execute git push command', async () => {

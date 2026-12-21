@@ -58,6 +58,7 @@ let worktreeReady = false;
 const dependencies: Partial<JobDependencies> = {
   addWorktree: async (...args) => { await recordCall('addWorktree', args); await mkdir(args[1], { recursive: true }); worktreeReady = true; },
   createWorktree: async (...args) => { await recordCall('createWorktree', args); await mkdir(args[1], { recursive: true }); worktreeReady = true; },
+  fetchNightlyBranch: async (...args) => { await recordCall('fetchNightlyBranch', args); },
   worktreeExists: async () => worktreeReady,
   removeWorktree: async () => { worktreeReady = false; },
   pruneWorktrees: async () => {},

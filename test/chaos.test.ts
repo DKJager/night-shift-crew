@@ -58,6 +58,8 @@ test('quick chaos runs from a clean clone without a runs directory', { timeout: 
   await copyFile(path.resolve('test/fixtures/chaos-worker.ts'), path.join(directory, 'test', 'fixtures', 'chaos-worker.ts'));
   // Keep this integration test offline; the clone itself contains no runtime data.
   await symlink(path.resolve('node_modules'), path.join(directory, 'node_modules'), 'dir');
+  // Tracked run evidence is not working state in a fresh target clone.
+  await rm(path.join(directory, 'runs'), { recursive: true, force: true });
   await rejects(access(path.join(directory, 'runs')), { code: 'ENOENT' });
 
   const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string }>((resolve, reject) => {

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Nightly, type NightlyDependencies } from '../src/nightly.js';
-import { branchExistsOnOrigin, createBranch, localBranchExists, push, remoteBranchSha } from '../src/git.js';
+import { branchExistsOnOrigin, createBranch, createWorktree, fetchNightlyBranch, localBranchExists, push, remoteBranchSha } from '../src/git.js';
 import { generateHtmlReport, generateMarkdownReport, type LedgerEntry } from '../src/report.js';
 
 const execFile = promisify(execFileCallback);
@@ -24,6 +24,7 @@ async function harness(overrides: Partial<NightlyDependencies> = {}) {
     createBranch: async (...args) => { record('createBranch', args); },
     branchExistsOnOrigin: async (...args) => { record('branchExistsOnOrigin', args); return false; },
     remoteBranchSha: async (...args) => { record('remoteBranchSha', args); return '0123456789abcdef0123456789abcdef01234567'; },
+    fetchNightlyBranch: async (...args) => { record('fetchNightlyBranch', args); },
     push: async (...args) => { record('push', args); },
     findPullRequest: async (...args) => { record('findPullRequest', args); return null; },
     openPullRequest: async (...args) => { record('openPullRequest', args); return '41'; },
@@ -183,7 +184,7 @@ test('REAL git on master: base movement is recorded and reported without rebasin
   const opened: unknown[][] = [];
   const nightly = new Nightly(config, {
     repositoryDir,
-    localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha, push,
+    localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha, fetchNightlyBranch, push,
     findPullRequest: async () => null,
     openPullRequest: async (...args) => { opened.push(args); return '44'; },
     updatePullRequest: async () => {},
@@ -220,6 +221,54 @@ test('REAL git on master: base movement is recorded and reported without rebasin
     ok(report.includes(`Base branch master moved during the shift: ${initialSha} to ${movedSha}`));
     ok(report.includes('No rebase or force-push was performed.'));
   }
+});
+
+test('fresh clone fetches a newly created nightly branch before creating a worktree from origin', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crew-fresh-nightly-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  const seedDir = path.join(directory, 'seed');
+  const remoteDir = path.join(directory, 'remote.git');
+  const cloneDir = path.join(directory, 'clone');
+  const worktreeDir = path.join(directory, 'worktree');
+  const branch = 'night/2026-12-21';
+  await mkdir(seedDir, { recursive: true });
+  await execFile('git', ['init', '--quiet', '--initial-branch=master'], { cwd: seedDir });
+  await execFile('git', ['config', 'user.email', 'test@example.invalid'], { cwd: seedDir });
+  await execFile('git', ['config', 'user.name', 'Test'], { cwd: seedDir });
+  await writeFile(path.join(seedDir, 'README.md'), 'initial\n');
+  await execFile('git', ['add', 'README.md'], { cwd: seedDir });
+  await execFile('git', ['commit', '--quiet', '-m', 'initial'], { cwd: seedDir });
+  await execFile('git', ['clone', '--quiet', '--shared', '--bare', seedDir, remoteDir]);
+  await execFile('git', ['clone', '--quiet', remoteDir, cloneDir]);
+  deepEqual((await execFile('git', ['for-each-ref', '--format=%(refname)', 'refs/heads'], { cwd: remoteDir })).stdout.trim(), 'refs/heads/master');
+
+  const nightly = new Nightly({ ...config, baseBranch: 'master' }, {
+    repositoryDir: cloneDir,
+    localBranchExists, createBranch, branchExistsOnOrigin, remoteBranchSha, fetchNightlyBranch, push,
+    findPullRequest: async () => null,
+    openPullRequest: async () => '1',
+    updatePullRequest: async () => {},
+    getQualityGate: async () => ({ status: 'OK', conditions: [], readAt: '2026-12-21T00:00:00.000Z' }),
+    record: async () => {}, log: async () => {},
+    now: () => new Date('2026-12-21T00:00:00.000Z'),
+  }, path.join(directory, 'run'));
+  await nightly.prepare();
+  equal(nightly.branch, branch);
+  const remoteSha = (await execFile('git', ['rev-parse', `refs/heads/${branch}`], { cwd: remoteDir })).stdout.trim();
+  equal((await execFile('git', ['rev-parse', `refs/remotes/origin/${branch}`], { cwd: cloneDir })).stdout.trim(), remoteSha);
+  await createWorktree('crew/S123', worktreeDir, `origin/${branch}`, 30_000, cloneDir);
+  equal((await execFile('git', ['rev-parse', 'HEAD'], { cwd: worktreeDir })).stdout.trim(), remoteSha);
+});
+
+test('a nightly setup refresh failure is logged without stopping later per-job retries', async (context) => {
+  const { directory, nightly, entries } = await harness({
+    branchExistsOnOrigin: async () => true,
+    fetchNightlyBranch: async () => { throw new Error('authenticated transport unavailable'); },
+  });
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  await nightly.prepare();
+  equal(nightly.snapshot.budgetStopReason, null);
+  ok(entries.some((entry) => entry.kind === 'nightly' && entry.outcome === 'refresh_failed' && entry.reason?.includes('authenticated transport unavailable')));
 });
 
 test('NOT_READY and an empty nightly gate wait, then re-check and keep working when OK', async (context) => {

@@ -41,6 +41,7 @@ function dependencies(worktreeDir: string, overrides: Partial<JobDependencies> =
     repositoryDir: '/repo', worktreeDir, projectKey: 'project', timeoutMs: 5000, gatePolls: 1,
     addWorktree: async () => { await mkdir(worktreeDir, { recursive: true }); },
     createWorktree: async () => { await mkdir(worktreeDir, { recursive: true }); },
+    fetchNightlyBranch: async () => {},
     worktreeExists: async () => true,
     removeWorktree: async () => { await rm(worktreeDir, { recursive: true, force: true }); },
     runTirion: async () => ({ exitCode: 0, summary: 'Fixed.', sessionId: 'session-1' }),
@@ -326,6 +327,26 @@ test('an unreadable evidence bundle fails closed instead of replacing observed v
   equal(await readFile(path.join(directory, 'evidence', 'S123.json'), 'utf8'), '{broken');
 });
 
+test('a failed nightly refresh drops the job with the transport error and skips worktree creation', async (context) => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-nightly-refresh-'));
+  context.after(async () => rm(directory, { recursive: true, force: true }));
+  let worktrees = 0;
+  const execution = await runJob(config, input, {
+    checkpointDir: directory,
+    providers: [provider('crew-scout'), fixerProvider(), provider('crew-reviewer'), provider('crew-reporter')],
+    dependencies: dependencies(path.join(directory, 'worktree'), {
+      worktreeExists: async () => false,
+      fetchNightlyBranch: async () => { throw new Error('authenticated fetch unavailable'); },
+      pruneWorktrees: async () => {},
+      addWorktree: async () => { worktrees += 1; },
+      createWorktree: async () => { worktrees += 1; },
+    }),
+  });
+  equal(execution.result.status, 'dropped');
+  match(execution.result.reason, /authenticated fetch unavailable/);
+  equal(worktrees, 0);
+});
+
 test('publish is idempotent when the pull request already exists', async (context) => {
   const directory = await mkdtemp(path.join(tmpdir(), 'night-shift-publish-'));
   context.after(async () => rm(directory, { recursive: true, force: true }));
@@ -564,8 +585,8 @@ test('SIGKILL during review resumes from disk without repeating any finished eff
   try { failure = await readFile(path.join(directory, 'worker-error.json'), 'utf8'); } catch { /* No worker error was recorded. */ }
   deepEqual(result, { code: 0, signal: null }, `Resume failed: ${resumeError}\n${failure}`);
   const calls = (await readFile(path.join(directory, 'calls.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { name: string; args: unknown[] });
-  deepEqual(calls.map((call) => call.name).filter((name) => !['getDiffStats', 'findPullRequest'].includes(name)), ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'branchExistsOnOrigin', 'commit', 'push', 'openPullRequest', 'getQualityGateStatus', 'mergePullRequest']);
-  for (const name of ['addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'commit', 'push', 'openPullRequest', 'mergePullRequest']) {
+  deepEqual(calls.map((call) => call.name).filter((name) => !['getDiffStats', 'findPullRequest'].includes(name)), ['fetchNightlyBranch', 'addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'branchExistsOnOrigin', 'commit', 'push', 'openPullRequest', 'getQualityGateStatus', 'mergePullRequest']);
+  for (const name of ['fetchNightlyBranch', 'addWorktree', 'runTirion', 'runTests', 'checkDiffLimits', 'checkChangedFiles', 'getDiff', 'commit', 'push', 'openPullRequest', 'mergePullRequest']) {
     equal(calls.filter((call) => call.name === name).length, 1, `${name} must execute exactly once`);
   }
   deepEqual(callArguments(calls.find((call) => call.name === 'addWorktree')!), { 0: 'crew/S123', 1: path.join(directory, 'worktree'), 2: 300000, 3: process.cwd() });
