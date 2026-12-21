@@ -180,6 +180,7 @@ The exam needs only `OMEGA_API_KEY`, `OMEGA_MODEL_ENDPOINT`, `REVIEWER_MODEL`, `
 
 - **Reviewer exam:** Four runs against the live reviewer model covered 17 cases each: 11 bad fixes and 6 good fixes. All 11 bad fixes were caught in every run. Good fixes wrongly rejected were **0, 0, 0, and 1 of 6**, respectively. There were no unreadable answers. This is a small set.
 - **Pull-the-plug test:** The full test passed at **33 of 33 kill points in 168 seconds** on a fresh clone. It uses simulated GitHub and SonarQube services, not live services.
+- **Live pull-the-plug test (21 Dec):** against live GitHub and SonarQube Cloud on [DKJager/validator-live](https://github.com/DKJager/validator-live), every crew process was killed with SIGKILL during the publish step, twice, in two separate shifts. Both times `resume` finished that publish with one pull request and no duplicate. The first fix was merged ([#1](https://github.com/DKJager/validator-live/pull/1)); the second was rejected by the reviewer and left open for a human ([#3](https://github.com/DKJager/validator-live/pull/3)). Earlier the same day one attempt stopped on the first-night bug listed below, and one was killed before any fix reached the publish step.
 
 ### Official run 4
 
@@ -210,6 +211,8 @@ Five live rehearsals came before these official runs.
 - One failing job ended the whole night; fixed in `0324a54`.
 - Job selection starved and the crew went idle; fixed in `cb95a93`.
 - GitHub 422 on an existing pull request ended the night; fixed in `66ec402`.
+- On a repository's first night, every job was dropped because the new nightly branch was never fetched into the local clone; fixed in `566cbc7`.
+- After a hard kill and a resume, the morning report said "None recorded" under crashes; fixed in `b942894`.
 
 The offline chaos test uses simulated services, so these bugs needed live runs to find.
 

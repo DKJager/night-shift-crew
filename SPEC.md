@@ -157,3 +157,12 @@ Before starting each job, read the nightly pull request's gate conditions. If an
    (c) The Markdown and the HTML report must show the same facts.
    (d) Add tests for: kill then resume finished; kill then resume of two jobs; crash entry plus resume; clean shift. The first two must fail on the code before this change.
    (e) All existing tests and the chaos proof must still pass. Do not weaken, skip or delete any test. Do not change README.md. Do not touch the runs/ folder.
+
+## Amendments, eighteenth set (README: live pull-the-plug test and two more bugs)
+30. README ONLY. Change nothing except README.md. Keep every existing number and sentence that is still true.
+   (a) In "Bugs found by the live runs" add two bullets after the existing six, in the same style:
+       - On a repository's first night, every job was dropped because the new nightly branch was never fetched into the local clone; fixed in `566cbc7`.
+       - After a hard kill and a resume, the morning report said "None recorded" under crashes; fixed in `b942894`.
+   (b) Directly after the "Pull-the-plug test" bullet in "Measured results", add one bullet: "**Live pull-the-plug test (21 Dec):** against live GitHub and SonarQube Cloud on [DKJager/validator-live](https://github.com/DKJager/validator-live), every crew process was killed with SIGKILL during the publish step, twice, in two separate shifts. Both times `resume` finished that publish with one pull request and no duplicate. The first fix was merged ([#1](https://github.com/DKJager/validator-live/pull/1)); the second was rejected by the reviewer and left open for a human ([#3](https://github.com/DKJager/validator-live/pull/3)). Earlier the same day one attempt stopped on the first-night bug listed below, and one was killed before any fix reached the publish step."
+   (c) In the same "Pull-the-plug test" bullet leave the 168 seconds figure as it is.
+   (d) Do not touch any other file. Do not touch the runs/ folder.
